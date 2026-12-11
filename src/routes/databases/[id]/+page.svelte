@@ -1,710 +1,1525 @@
 <script lang="ts">
 	import { BRAND } from '#lib/brand';
-	import { page as appPage } from '$app/state';
-	import { EMPTY_GROUP_KEY, collapsedParam, groupKeyOf, toggleCollapsedKey } from '#lib/group-key';
-	import type { CollectionSummary, GroupInfo, Property, RowRecord } from '#lib/server/collections';
+	import { deserialize } from '$app/forms';
+	import { goto, invalidateAll } from '$app/navigation';
+	import { page } from '$app/state';
+	import { chipHue } from '#lib/chip-hue';
+	import { aggregateAllowedFor, formatCellPreview } from '#lib/collections-shared';
+	import { EMPTY_GROUP_KEY, groupKeyOf } from '#lib/group-key';
+	import type { AggregateFn, GroupInfo, Property, ResolvedRelation, RowRecord } from '#lib/server/collections';
+	import { toast } from '#lib/ui.svelte';
 
 	let { data, form } = $props();
-	const db = $derived(data.collection as CollectionSummary);
-	const fields = $derived(data.collection.properties as Property[]);
-	const visible = $derived(fields.filter((p: Property) => (data.columns as string[]).includes(p.name)));
 
-	const closeHref = $derived(hrefWith({ edit: null, new: null, saved: null }));
+	let showFilter = $state(false);
+	let showColumns = $state(false);
+	let showSaveView = $state(false);
+	let showAddProp = $state(false);
+	let newPropType = $state<string>('text');
+	let newPropRel = $state<string>('');
 
-	function editHref(rowId: string): string {
-		return hrefWith({ edit: rowId, new: null, saved: null });
-	}
+	// Quick filter search synced with ?q=
+	// svelte-ignore state_referenced_locally -- seeded from data.q, then kept synced via $effect
+	let quickQ = $state(data.q);
+	$effect(() => {
+		quickQ = data.q;
+	});
+	let quickTimer: ReturnType<typeof setTimeout> | undefined;
 
-	function fieldValue(prop: Property, row: { values: Record<string, unknown> } | null): string {
-		const value = row?.values[prop.name];
-		if (value === null || value === undefined) return '';
-		if (prop.type === 'date') return String(value).slice(0, 10);
-		return String(value);
-	}
+	// Inline table cell edit state
+	let inlineCell = $state<{ rowId: string; propName: string; baseUpdatedAt: string; value: string; saving: boolean } | null>(null);
 
-	function listValue(prop: Property, row: { values: Record<string, unknown> } | null): string[] {
-		const value = row?.values[prop.name];
-		return Array.isArray(value) ? value.map(String) : [];
-	}
+	// Kanban drag state
+	let draggingRowId = $state<string | null>(null);
+	let dropLaneKey = $state<string | null>(null);
 
-	function hrefWith(changes: Record<string, string | null>): string {
-		const url = new URL(appPage.url.href);
-		for (const [key, value] of Object.entries(changes)) {
-			if (value === null) url.searchParams.delete(key);
-			else url.searchParams.set(key, value);
+	// Peek drawer Markdown note state
+	let noteDraft = $state('');
+	let noteTab = $state<'write' | 'preview'>('write');
+	let lastPeekKey = $state<string | null>(null);
+	$effect(() => {
+		const nextKey = data.peek?.row.id ?? (data.creating ? '__new__' : null);
+		if (nextKey !== lastPeekKey) {
+			lastPeekKey = nextKey;
+			noteDraft = data.peek?.row.content ?? '';
+			noteTab = data.canEdit ? 'write' : 'preview';
 		}
-		return url.pathname + (url.searchParams.size ? `?${url.searchParams}` : '');
-	}
-
-	function sortHref(name: string): string {
-		const current = data.sorts[0];
-		const next = current && current.property === name && current.direction === 'asc' ? 'desc' : 'asc';
-		const url = new URL(appPage.url.href);
-		url.searchParams.set('sort', `${name}:${next}`);
-		url.searchParams.delete('offset');
-		return url.pathname + (url.searchParams.size ? `?${url.searchParams}` : '');
-	}
-
-	function sortMark(name: string): string {
-		const current = data.sorts[0];
-		if (!current || current.property !== name) return '';
-		return current.direction === 'asc' ? '↑' : '↓';
-	}
-
-	function viewHref(id: string): string {
-		return id ? `/databases/${db.id}?view=${encodeURIComponent(id)}` : `/databases/${db.id}`;
-	}
-
-	function cellText(value: unknown): string {
-		if (value === null || value === undefined || value === '') return '—';
-		if (typeof value === 'boolean') return value ? '✓' : '—';
-		if (Array.isArray(value)) return value.length ? value.join(', ') : '—';
-		if (typeof value === 'number') return value.toLocaleString('de-DE');
-		return String(value);
-	}
-
-	function filterValue(index: number, key: 'op' | 'value'): string {
-		const filter = data.filters[index];
-		if (!filter) return key === 'op' ? 'contains' : '';
-		return key === 'op' ? filter.op : String(filter.value ?? '');
-	}
-
-	const first = $derived(data.total === 0 ? 0 : data.offset + 1);
-	const last = $derived(Math.min(data.offset + data.rows.length, data.total));
-
-	// the title property labels a card; a view may hide it, so fall back to the first visible column
-	const titleProp = $derived(visible.find((p: Property) => p.type === 'title') ?? visible[0]);
-	const cardFields = $derived(visible.filter((p: Property) => p.id !== titleProp?.id));
-	const currentSort = $derived(data.sorts[0] ? `${data.sorts[0].property}:${data.sorts[0].direction}` : '');
-
-	const groupProp = $derived.by((): Property | null => {
-		const name = data.group as string;
-		if (!name || !data.groups) return null;
-		return fields.find((p: Property) => p.name.toLowerCase() === name.toLowerCase()) ?? null;
 	});
 
-	interface GroupSection {
-		key: string | null;
+	// Bulk selection state
+	let selected = $state<Record<string, boolean>>({});
+	let bulkProp = $state('');
+
+	const visibleProps = $derived(
+		data.columns.map((c) => data.collection.properties.find((p) => p.name === c)).filter((p): p is Property => !!p)
+	);
+	const propMap = $derived(new Map(data.collection.properties.map((p) => [p.name, p])));
+	const colTitle = (id: string): string => data.allCollections.find((c) => c.id === id)?.name ?? id;
+	const rowById = $derived(new Map(data.rows.map((r) => [r.id, r])));
+	const selectedView = $derived(data.views.find((v) => v.id === data.view));
+	const titleProp = $derived(data.collection.properties.find((p) => p.type === 'title') ?? data.collection.properties[0]);
+	const relationProps = $derived(data.collection.properties.filter((p) => p.type === 'relation'));
+	const boardableProps = $derived(data.collection.properties.filter((p) => p.type === 'select' || p.type === 'checkbox'));
+
+	const rowTitle = (row: RowRecord): string => {
+		const t = titleProp ? row.values[titleProp.name] : '';
+		return typeof t === 'string' && t ? t : '(Untitled)';
+	};
+
+	const bulkProperty = $derived(
+		data.collection.properties.find((p) => p.name === bulkProp) ??
+			data.collection.properties.find((p) => p.type !== 'title' && p.type !== 'rollup')
+	);
+	const pickedIds = $derived(data.rows.map((r) => r.id).filter((id) => selected[id]));
+	const pickedCount = $derived(pickedIds.length);
+	const allPicked = $derived(data.rows.length > 0 && pickedCount === data.rows.length);
+
+	const toggleAll = (on: boolean) => {
+		selected = on ? Object.fromEntries(data.rows.map((r) => [r.id, true])) : {};
+	};
+	const toggleOne = (id: string, on: boolean) => {
+		selected = { ...selected, [id]: on };
+	};
+	const undoTitle = $derived.by(() => {
+		const b = data.batches.find((x) => x.batch_id === data.batch);
+		return b && !b.undone ? `${b.row_count} ${b.row_count === 1 ? 'row' : 'rows'}` : '';
+	});
+
+	const groupProp = $derived(
+		data.group ? data.collection.properties.find((p) => p.name.toLowerCase() === data.group.toLowerCase()) : undefined
+	);
+	const collapsedSet = $derived(new Set(data.collapsed));
+
+	const formatNumber = (n: number): string => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+	const formatAgg = (a: { fn: AggregateFn; value: number | string | null }): string => {
+		if (a.value === null) return '—';
+		const v = typeof a.value === 'number' ? formatNumber(a.value) : a.value;
+		const labels: Record<AggregateFn, string> = {
+			count: 'count',
+			count_values: 'filled',
+			sum: 'sum',
+			min: 'min',
+			max: 'max',
+			average: 'avg'
+		};
+		return `${labels[a.fn]} ${v}`;
+	};
+	const aggSummaries = $derived(
+		data.aggregates
+			? Object.entries(data.aggregates)
+					.filter(([, a]) => a.value !== null)
+					.map(([prop, a]) => `${prop}: ${formatAgg(a)}`)
+			: []
+	);
+
+	interface Section {
+		key: string;
+		label: string;
 		count: number;
 		collapsed: boolean;
 		rows: RowRecord[];
 	}
-
-	/**
-	 * One section per group from the store, in order, with the page's rows bucketed under their
-	 * key. Rows whose JS key matches no SQL key (exotic stored forms) get their own section at
-	 * the end. Collapsed groups have no rows: the load already hid them.
-	 */
-	const sections = $derived.by((): GroupSection[] | null => {
-		const groups = data.groups as GroupInfo[] | null;
-		const prop = groupProp;
-		if (!groups || !prop) return null;
-		const collapsed = new Set<string>(data.collapsed as string[]);
-		const out: GroupSection[] = groups.map((g) => ({
-			key: g.key,
-			count: g.count,
-			collapsed: collapsed.has(g.key ?? EMPTY_GROUP_KEY),
-			rows: []
-		}));
-		const byKey = new Map<string, GroupSection>(out.map((s) => [s.key ?? EMPTY_GROUP_KEY, s]));
-		for (const row of data.rows as RowRecord[]) {
-			const key = groupKeyOf(prop, row.values[prop.name]) ?? EMPTY_GROUP_KEY;
-			const section = byKey.get(key);
-			if (!section) {
-				const leftover: GroupSection = { key: key === EMPTY_GROUP_KEY ? null : key, count: 1, collapsed: false, rows: [row] };
-				byKey.set(key, leftover);
-				out.push(leftover);
-				continue;
-			}
-			section.rows.push(row);
+	const sections = $derived.by((): Section[] => {
+		if (!data.groups || !groupProp) return [{ key: '', label: '', count: data.rows.length, collapsed: false, rows: data.rows }];
+		const byKey = new Map<string, RowRecord[]>();
+		for (const r of data.rows) {
+			const k = groupKeyOf(groupProp, r.values[groupProp.name]) ?? EMPTY_GROUP_KEY;
+			const list = byKey.get(k);
+			if (list) list.push(r);
+			else byKey.set(k, [r]);
 		}
-		return out;
+		return data.groups.map((g: GroupInfo) => {
+			const k = g.key ?? EMPTY_GROUP_KEY;
+			const label =
+				g.key === null
+					? '(Empty)'
+					: groupProp.type === 'checkbox'
+						? g.key === 'true'
+							? 'Checked'
+							: 'Unchecked'
+						: g.key;
+			return { key: k, label, count: g.count, collapsed: collapsedSet.has(k), rows: byKey.get(k) ?? [] };
+		});
 	});
 
-	function groupLabel(section: GroupSection): string {
-		if (section.key === null) return '(empty)';
-		if (groupProp?.type === 'multi_select' && section.key.startsWith('[')) {
+	// Board lanes
+	const boardProp = $derived(propMap.get(data.boardBy));
+	const boardSumProp = $derived(data.collection.properties.find((p) => p.type === 'number'));
+	interface BoardLane {
+		key: string;
+		label: string;
+		rawValue: string;
+		rows: RowRecord[];
+		sum: number | null;
+	}
+	const boardLanes = $derived.by((): BoardLane[] => {
+		if (!boardProp) return [];
+		const lanes: { key: string; label: string; rawValue: string }[] = [];
+		const seen = new Set<string>();
+		if (boardProp.type === 'select') {
+			for (const opt of boardProp.options ?? []) {
+				lanes.push({ key: opt, label: opt, rawValue: opt });
+				seen.add(opt);
+			}
+			for (const r of data.rows) {
+				const k = groupKeyOf(boardProp, r.values[boardProp.name]) ?? EMPTY_GROUP_KEY;
+				if (k !== EMPTY_GROUP_KEY && !seen.has(k)) {
+					seen.add(k);
+					lanes.push({ key: k, label: k, rawValue: k });
+				}
+			}
+			lanes.push({ key: EMPTY_GROUP_KEY, label: 'No value', rawValue: '' });
+		} else if (boardProp.type === 'checkbox') {
+			lanes.push({ key: 'false', label: 'Unchecked', rawValue: '' });
+			lanes.push({ key: 'true', label: 'Checked', rawValue: '1' });
+		}
+		const buckets = new Map<string, RowRecord[]>(lanes.map((l) => [l.key, []]));
+		for (const r of data.rows) {
+			const k = groupKeyOf(boardProp, r.values[boardProp.name]) ?? EMPTY_GROUP_KEY;
+			const list = buckets.get(k);
+			if (list) list.push(r);
+			else buckets.get(EMPTY_GROUP_KEY)?.push(r);
+		}
+		return lanes.map((l) => {
+			const rows = buckets.get(l.key) ?? [];
+			let sum: number | null = null;
+			if (boardSumProp && rows.length) {
+				let total = 0;
+				let count = 0;
+				for (const row of rows) {
+					const v = row.values[boardSumProp.name];
+					if (typeof v === 'number' && !Number.isNaN(v)) {
+						total += v;
+						count++;
+					}
+				}
+				if (count > 0) sum = total;
+			}
+			return { ...l, rows, sum };
+		});
+	});
+
+	// Rollup add-property helper options
+	const selectedRollupRelProp = $derived(
+		relationProps.find((p) => p.name === newPropRel) ?? relationProps[0]
+	);
+	const rollupTargetProps = $derived.by(() => {
+		const cfg = selectedRollupRelProp?.config;
+		if (!cfg || !('target_collection_id' in cfg)) return [];
+		const targetCol = data.allCollections.find((c) => c.id === cfg.target_collection_id);
+		return targetCol?.properties ?? [];
+	});
+
+	function urlWith(updates: Record<string, string | null>): string {
+		const next = new URL(page.url.href);
+		for (const [k, v] of Object.entries(updates)) {
+			if (v === null) next.searchParams.delete(k);
+			else next.searchParams.set(k, v);
+		}
+		return next.pathname + next.search;
+	}
+
+	function filterUrlWithout(index: number): string {
+		const next = new URL(page.url.href);
+		for (let i = 0; i < 5; i++) {
+			next.searchParams.delete(`p${i}`);
+			next.searchParams.delete(`o${i}`);
+			next.searchParams.delete(`v${i}`);
+		}
+		const kept = data.filters.filter((_, idx) => idx !== index);
+		kept.forEach((f, i) => {
+			next.searchParams.set(`p${i}`, f.property);
+			next.searchParams.set(`o${i}`, f.op);
+			if (f.value !== undefined) next.searchParams.set(`v${i}`, String(f.value));
+		});
+		return next.pathname + next.search;
+	}
+
+	function collapseHref(key: string): string {
+		const next = new Set(collapsedSet);
+		if (next.has(key)) next.delete(key);
+		else next.add(key);
+		return urlWith({ collapsed: next.size ? [...next].join(',') : null });
+	}
+
+	function sortHref(prop: string): string {
+		const cur = data.sorts[0];
+		const dir = cur?.property === prop && cur.direction === 'asc' ? 'desc' : 'asc';
+		return urlWith({ sort: `${prop}:${dir}`, offset: null });
+	}
+
+	function toggleColumn(colName: string) {
+		const exists = data.columns.includes(colName);
+		const nextCols = exists
+			? data.columns.filter((c) => c !== colName)
+			: data.collection.properties.map((p) => p.name).filter((name) => data.columns.includes(name) || name === colName);
+		void goto(urlWith({ cols: nextCols.join(',') }), { reset: false });
+	}
+
+	function setAggregate(propName: string, fn: string) {
+		const next: Record<string, string> = { ...data.activeAggregates };
+		if (!fn || fn === 'none') delete next[propName];
+		else next[propName] = fn;
+		const encoded = Object.entries(next)
+			.map(([k, v]) => `${encodeURIComponent(k)}:${v}`)
+			.join(',');
+		void goto(urlWith({ agg: encoded }), { reset: false });
+	}
+
+	function aggSerial(): string {
+		return Object.entries(data.activeAggregates)
+			.map(([k, v]) => `${encodeURIComponent(k)}:${v}`)
+			.join(',');
+	}
+
+	function onQuickInput() {
+		clearTimeout(quickTimer);
+		quickTimer = setTimeout(() => {
+			const trimmed = quickQ.trim();
+			void goto(urlWith({ q: trimmed || null, offset: null }), { reset: false, replaceState: true });
+		}, 160);
+	}
+
+	function peekHref(rowId: string): string {
+		return urlWith({ row: rowId, edit: null, new: null, preset_prop: null, preset_val: null });
+	}
+
+	function closePeekHref(): string {
+		return urlWith({ row: null, edit: null, new: null, preset_prop: null, preset_val: null });
+	}
+
+	async function patchCellValue(row: RowRecord, propName: string, val: unknown): Promise<void> {
+		const body = new FormData();
+		body.set('row_id', row.id);
+		body.set('property', propName);
+		body.set('base_updated_at', row.updated_at);
+		if (Array.isArray(val)) {
+			for (const item of val) body.append('value', String(item));
+		} else if (typeof val === 'boolean') {
+			body.set('value', val ? '1' : '');
+		} else {
+			body.set('value', val === undefined || val === null ? '' : String(val));
+		}
+		const res = await fetch(`${page.url.pathname}?/patchCell`, {
+			method: 'POST',
+			body,
+			headers: {
+				accept: 'application/json',
+				'x-sveltekit-action': 'true'
+			}
+		});
+		const text = await res.text().catch(() => '');
+		let msg = '';
+		if (!res.ok) {
 			try {
-				const parsed: unknown = JSON.parse(section.key);
-				if (Array.isArray(parsed)) return parsed.map(String).join(', ');
+				const parsed = JSON.parse(text) as { message?: string };
+				msg = parsed?.message ?? '';
 			} catch {
-				/* the raw stored key wins */
+				/* non-json error response */
+			}
+			toast(msg || 'Could not save cell');
+			return;
+		}
+		if (text) {
+			try {
+				const result = deserialize(text);
+				if (result.type === 'failure') {
+					toast(String((result.data as { error?: string } | undefined)?.error ?? 'Could not save cell'));
+					return;
+				}
+				if (result.type === 'error') {
+					toast(result.error?.message ?? 'Could not save cell');
+					return;
+				}
+			} catch {
+				/* fallback reload */
 			}
 		}
-		return section.key;
+		await invalidateAll();
 	}
 
-	/** The footer value for one visible column, or '' when the column has no aggregate. */
-	function aggregateText(prop: Property): string {
-		const aggs = data.aggregates as Record<string, { fn: string; value: unknown }> | null;
-		if (!aggs) return '';
-		const key = Object.keys(aggs).find((k) => k.toLowerCase() === prop.name.toLowerCase());
-		const entry = key ? aggs[key] : undefined;
-		if (!entry) return '';
-		if (entry.value === null || entry.value === undefined) return '—';
-		if (prop.type === 'date' && typeof entry.value === 'string') return cellText(entry.value.slice(0, 10));
-		return cellText(entry.value);
+	function startInlineEdit(row: RowRecord, prop: Property) {
+		if (!data.canEdit || data.bulk) return;
+		if (['title', 'checkbox', 'select', 'multi_select', 'relation', 'rollup'].includes(prop.type)) return;
+		const v = row.values[prop.name];
+		inlineCell = {
+			rowId: row.id,
+			propName: prop.name,
+			baseUpdatedAt: row.updated_at,
+			value: v === null || v === undefined ? '' : String(v),
+			saving: false
+		};
 	}
 
-	// ---- bulk edit -----------------------------------------------------------------------
-	/** Row ids ticked on this page; the panel form collects them through `form="bulk-form"`. */
-	let selected = $state<Set<string>>(new Set());
-	let bulkProp = $state('');
-
-	/** A row that filter, sort or paging moved off the page leaves the selection with it. */
-	$effect(() => {
-		const onPage = new Set(data.rows.map((r: RowRecord) => r.id));
-		if ([...selected].some((id) => !onPage.has(id))) selected = new Set([...selected].filter((id) => onPage.has(id)));
-	});
-
-	const selectedCount = $derived(selected.size);
-	const allSelected = $derived(data.rows.length > 0 && data.rows.every((r: RowRecord) => selected.has(r.id)));
-	/** Titles stay out of reach: a bulk change would rename the collection in one click. */
-	const bulkProperties = $derived(fields.filter((p: Property) => p.type !== 'title'));
-
-	function toggleRow(rowId: string, on: boolean): void {
-		const next = new Set(selected);
-		if (on) next.add(rowId);
-		else next.delete(rowId);
-		selected = next;
+	async function commitInlineEdit() {
+		if (!inlineCell || inlineCell.saving) return;
+		const target = inlineCell;
+		const row = rowById.get(target.rowId);
+		const orig = row?.values[target.propName];
+		const origStr = orig === null || orig === undefined ? '' : String(orig);
+		if (!row || target.value === origStr) {
+			inlineCell = null;
+			return;
+		}
+		inlineCell = { ...target, saving: true };
+		await patchCellValue(row, target.propName, target.value);
+		inlineCell = null;
 	}
 
-	function toggleAllRows(on: boolean): void {
-		const ids = data.rows.map((r: RowRecord) => r.id);
-		selected = on ? new Set([...selected, ...ids]) : new Set([...selected].filter((id) => !ids.includes(id)));
+	function onCardDragStart(e: DragEvent, rowId: string) {
+		draggingRowId = rowId;
+		if (e.dataTransfer) {
+			e.dataTransfer.effectAllowed = 'move';
+			e.dataTransfer.setData('text/plain', rowId);
+		}
 	}
 
-	function bulkLabel(row: RowRecord): string {
-		return titleProp ? cellText(row.values[titleProp.name]) : row.id;
+	async function onLaneDrop(e: DragEvent, lane: BoardLane) {
+		e.preventDefault();
+		const id = draggingRowId || e.dataTransfer?.getData('text/plain') || '';
+		draggingRowId = null;
+		dropLaneKey = null;
+		if (!id || !boardProp || !data.canEdit) return;
+		const row = rowById.get(id);
+		if (!row) return;
+		const currentKey = groupKeyOf(boardProp, row.values[boardProp.name]) ?? EMPTY_GROUP_KEY;
+		if (currentKey === lane.key) return;
+		await patchCellValue(row, boardProp.name, lane.rawValue);
 	}
 
-	/** The panel is opened by a link (`?bulk=1`) so it works without JS; the click upgrades it. */
-	let bulkPanel = $state(false);
-	const panelOpen = $derived(data.bulk || bulkPanel);
+	function peekDefaultVal(prop: Property): unknown {
+		if (data.peek) return data.peek.row.values[prop.name];
+		if (data.creating && data.presetProp === prop.name) return data.presetVal;
+		return '';
+	}
+
+	function galleryAccentHue(row: RowRecord): number | null {
+		const firstSelect = data.collection.properties.find((p) => p.type === 'select');
+		const val = firstSelect ? row.values[firstSelect.name] : null;
+		return typeof val === 'string' && val ? chipHue(val) : null;
+	}
+
+	const filterCount = $derived(data.filters.length);
+	const peekOpen = $derived(!!data.peek || (data.creating && data.canEdit));
 </script>
 
-{#snippet cell(prop: Property, value: unknown)}
-	{#if prop.type === 'checkbox'}
-		<span class:checked={value === true}>{value === true ? '✓' : '—'}</span>
-	{:else if prop.type === 'select' && value}
-		<span class="chip">{cellText(value)}</span>
-	{:else if prop.type === 'multi_select' && Array.isArray(value) && value.length}
-		<span class="chips">{#each value as v (v)}<span class="chip">{v}</span>{/each}</span>
-	{:else if prop.type === 'url' && value}
-		<a href={String(value)} target="_blank" rel="noopener noreferrer">{String(value).replace(/^https?:\/\//, '')}</a>
-	{:else if prop.type === 'email' && value}
-		<a href="mailto:{String(value)}">{String(value)}</a>
-	{:else}
-		{cellText(value)}
-	{/if}
-{/snippet}
-
-{#snippet rowItem(row: RowRecord)}
-	<tr class:selected={selected.has(row.id)}>
-		{#if data.canEdit}
-			<td class="pick">{@render rowPick(row)}</td>
-		{/if}
-		{#each visible as prop (prop.id)}
-			{@const value = row.values[prop.name]}
-			{#if prop.id === titleProp?.id}
-				<th scope="row" class="cell type-{prop.type}">
-					<span class="title-cell">
-						<strong>{cellText(value)}</strong>
-						{#if data.canEdit}<a class="edit-link" href={editHref(row.id)}>Edit</a>{/if}
-					</span>
-				</th>
-			{:else}
-				<td class="cell type-{prop.type}">
-					{@render cell(prop, value)}
-				</td>
-			{/if}
-		{/each}
-	</tr>
-{/snippet}
-
-{#snippet cardItem(row: RowRecord)}
-	<li class="card" class:selected={selected.has(row.id)}>
-		<div class="card-head">
-			{#if data.canEdit}<span class="card-pick">{@render rowPick(row)}</span>{/if}
-			<span class="card-title">{titleProp ? cellText(row.values[titleProp.name]) : '—'}</span>
-			{#if data.canEdit}<a class="btn small" href={editHref(row.id)}>Edit</a>{/if}
-		</div>
-		<dl class="card-fields">
-			{#each cardFields as prop (prop.id)}
-				<div class="card-field">
-					<dt>{prop.name}</dt>
-					<dd class="type-{prop.type}">{@render cell(prop, row.values[prop.name])}</dd>
-				</div>
-			{/each}
-		</dl>
-	</li>
-{/snippet}
-
-{#snippet groupHead(section: GroupSection)}
-	<a
-		class="group-toggle"
-		href={hrefWith({ collapsed: toggleCollapsedKey(data.collapsed as string[], section.key) })}
-		aria-expanded={!section.collapsed}
-		title={section.collapsed ? 'Expand group' : 'Collapse group'}>{section.collapsed ? '▸' : '▾'}</a
-	>
-{/snippet}
-
-
-{#snippet fieldInput(prop: Property, row: RowRecord | null)}
-	{#if prop.type === 'checkbox'}
-		<input type="hidden" name={`p:${prop.name}`} value="0" />
-		<input type="checkbox" name={`p:${prop.name}`} value="1" checked={row?.values[prop.name] === true} />
-	{:else if prop.type === 'select'}
-		<select name={`p:${prop.name}`}>
-			<option value="">—</option>
-			{#each prop.options ?? [] as option (option)}
-				<option value={option} selected={fieldValue(prop, row) === option}>{option}</option>
-			{/each}
-		</select>
-	{:else if prop.type === 'multi_select'}
-		<span class="multi">
-			{#each prop.options ?? [] as option (option)}
-				<label class="check">
-					<input type="checkbox" name={`p:${prop.name}`} value={option} checked={listValue(prop, row).includes(option)} />
-					{option}
-				</label>
-			{/each}
-		</span>
-	{:else if prop.type === 'number'}
-		<input type="number" step="any" name={`p:${prop.name}`} value={fieldValue(prop, row)} />
-	{:else if prop.type === 'date'}
-		<input type="date" name={`p:${prop.name}`} value={fieldValue(prop, row)} />
-	{:else if prop.type === 'url'}
-		<input type="url" name={`p:${prop.name}`} value={fieldValue(prop, row)} />
-	{:else if prop.type === 'email'}
-		<input type="email" name={`p:${prop.name}`} value={fieldValue(prop, row)} />
-	{:else}
-		<input type="text" name={`p:${prop.name}`} value={fieldValue(prop, row)} />
-	{/if}
-{/snippet}
-
-{#snippet rowPick(row: RowRecord)}
-	<input type="checkbox" name="row_id" value={row.id} form="bulk-form" aria-label={`Select ${bulkLabel(row)}`} checked={selected.has(row.id)} onchange={(e) => toggleRow(row.id, e.currentTarget.checked)} />
-	<input type="hidden" name={`base:${row.id}`} value={row.updated_at} form="bulk-form" />
-{/snippet}
-
-<svelte:head><title>{db.name} · {BRAND}</title></svelte:head>
+<svelte:head><title>{data.collection.name} · {BRAND}</title></svelte:head>
+<svelte:window
+	onkeydown={(e) => {
+		if (e.key === 'Escape' && peekOpen) void goto(closePeekHref());
+	}}
+/>
 
 <article class="page database">
-	<header class="db-head">
-		<div>
-			<p class="eyebrow"><a href="/databases">Databases</a> / {db.properties.length} properties</p>
-			<h1><span class="db-icon" aria-hidden="true">{db.icon ?? '▦'}</span>{db.name}</h1>
+	<header class="db-header">
+		<div class="db-title-block">
+			<p class="eyebrow"><a href="/databases">Databases</a> · <span class="count-pill">{data.total} {data.total === 1 ? 'row' : 'rows'}</span></p>
+			<h1>
+				{#if data.collection.icon}<span class="db-ico" aria-hidden="true">{data.collection.icon}</span>{/if}
+				{data.collection.name}
+			</h1>
 		</div>
-		<div class="head-actions">
-			{#if data.canEdit}<a class="btn small primary" href={hrefWith({ new: '1', edit: null, saved: null })}>New row</a>{/if}
-			{#if data.canEdit}<a class="btn small" href={hrefWith({ bulk: '1', saved: null })}>Bulk edit</a>{/if}
-			<p class="db-count">{data.total} {data.total === 1 ? 'row' : 'rows'}</p>
+		<div class="db-head-actions">
+			{#if data.canEdit}
+				<a class="btn small primary" href={urlWith({ new: '1', row: null, edit: null, bulk: null })}>+ New row</a>
+				{#if data.layout === 'table'}
+					<a class="btn small" class:active={data.bulk} href={urlWith({ bulk: data.bulk ? null : '1', edit: null, row: null, new: null })}>
+						{data.bulk ? 'Done' : 'Bulk'}
+					</a>
+				{/if}
+			{/if}
+			<a class="btn small" href="/databases/{data.collection.id}/export?format=csv" title="Download CSV">CSV</a>
+			<a class="btn small" href="/databases/{data.collection.id}/export?format=json" title="Download JSON">JSON</a>
 		</div>
 	</header>
 
-	<nav class="views" aria-label="Views">
-		<a class:active={!data.view} href={viewHref('')}>All</a>
-		{#each data.views as view (view.id)}
-			<a class:active={data.view === view.id} href={viewHref(view.id)}>{view.name}</a>
-		{/each}
-	</nav>
-
-	{#if data.saved}
-		<div class="saved-row">
-			<p class="notice ok" role="status">Saved.</p>
-			{#if data.canEdit && data.batch}
-				<form class="saved-undo" method="post" action="?/undo">
-					<input type="hidden" name="batch_id" value={data.batch} />
-					<button class="btn small" type="submit">Undo bulk change</button>
-				</form>
-			{/if}
-		</div>
-	{/if}
 	{#if form?.error}
 		<p class="notice bad" role="alert">{form.error}</p>
 	{/if}
-
-	{#if data.canEdit}
-		<!-- One form for the whole selection: the row checkboxes join it through form="bulk-form", so
-		     the panel can sit above the table and the table keeps its own markup. -->
-		<form id="bulk-form" method="post" action="?/bulk">
-			{#if selectedCount || panelOpen}
-				<div class="bulk">
-					<div class="bulk-bar">
-						<span class="bulk-count">{selectedCount ? `${selectedCount} selected` : 'Bulk edit'}</span>
-						{#if !panelOpen}
-							<a
-								class="btn small primary"
-								href={hrefWith({ bulk: '1', saved: null })}
-								onclick={(e) => {
-									e.preventDefault();
-									bulkPanel = true;
-								}}>Bulk edit</a
-							>
-						{/if}
-						<button class="btn small" type="button" onclick={() => (selected = new Set())}>Clear</button>
-					</div>
-					{#if panelOpen}
-						<div class="bulk-fields">
-							<label class="field">
-								<span>Property</span>
-								<select name="property" bind:value={bulkProp}>
-									<option value="">Choose…</option>
-									{#each bulkProperties as prop (prop.id)}
-										<option value={prop.name}>{prop.name}</option>
-									{/each}
-								</select>
-							</label>
-							{#each bulkProperties as prop (prop.id)}
-								{#if !bulkProp || bulkProp === prop.name}
-									<label class="field">
-										<span>New value for {prop.name}</span>
-										{@render fieldInput(prop, null)}
-									</label>
-								{/if}
-							{/each}
-						</div>
-						<div class="bulk-actions">
-							<button class="btn small primary" type="submit">Apply to {selectedCount ? `${selectedCount} ` : 'selected '}rows</button>
-							<a
-								class="btn small"
-								href={hrefWith({ bulk: null, saved: null })}
-								onclick={(e) => {
-									e.preventDefault();
-									bulkPanel = false;
-								}}>Close</a
-							>
-						</div>
-					{/if}
-				</div>
-			{/if}
-		</form>
-	{/if}
-
-	{#if data.canEdit && (data.creating || data.editing)}
-		<section class="editor" aria-label={data.editing ? 'Edit row' : 'New row'}>
-			<h2>{data.editing ? 'Edit row' : 'New row'}</h2>
-			<form method="post" action="?/save">
-				<input type="hidden" name="row_id" value={data.editing?.id ?? ''} />
-				{#if data.editing}<input type="hidden" name="base_updated_at" value={data.editing.updated_at} />{/if}
-				<div class="fields">
-					{#each fields as prop (prop.id)}
-						<label class="field">
-							<span>{prop.name}</span>
-							{@render fieldInput(prop, data.editing)}
-						</label>
-					{/each}
-				</div>
-				<div class="editor-actions">
-					<button class="btn small primary" type="submit">Save</button>
-					<a class="btn small" href={closeHref}>Cancel</a>
-					{#if data.editing}
-						<button
-							class="btn small danger"
-							type="submit"
-							formaction="?/delete"
-							onclick={() => confirm('Delete this row?')}>Delete</button>
-					{/if}
-				</div>
-			</form>
-		</section>
-	{/if}
-
-	<form class="filters" method="get">
-		{#if data.view}<input type="hidden" name="view" value={data.view} />{/if}
-		{#if currentSort}<input type="hidden" name="sort" value={currentSort} />{/if}
-		{#if data.groupParam !== null}<input type="hidden" name="group" value={data.groupParam ?? ''} />{/if}
-		{#if (data.collapsed as string[]).length}<input type="hidden" name="collapsed" value={collapsedParam(data.collapsed as string[])} />{/if}
-		{#each [0, 1, 2] as i}
-			<div class="filter-row">
-				<select name="p{i}" aria-label="Filter property {i + 1}">
-					<option value="">Filter…</option>
-					{#each fields as prop (prop.id)}
-						<option value={prop.name} selected={data.filters[i]?.property === prop.name}>{prop.name}</option>
-					{/each}
-				</select>
-				<select name="o{i}" aria-label="Filter operator {i + 1}">
-					{#each data.ops as op (op)}
-						<option value={op} selected={filterValue(i, 'op') === op}>{op.replaceAll('_', ' ')}</option>
-					{/each}
-				</select>
-				<input name="v{i}" value={filterValue(i, 'value')} placeholder="value" aria-label="Filter value {i + 1}" />
-			</div>
-		{/each}
-		<div class="filter-actions">
-			<button class="btn small primary" type="submit">Apply filters</button>
-			<a class="btn small" href={viewHref(data.view)}>Clear</a>
-		</div>
-	</form>
-
-	{#if data.canEdit}
-		<form class="save-view" method="post" action="?/saveView">
-			{#if data.view}<input type="hidden" name="view" value={data.view} />{/if}
-			{#each data.filters as filter, i (i)}
-				<input type="hidden" name="p{i}" value={filter.property} />
-				<input type="hidden" name="o{i}" value={filter.op} />
-				<input type="hidden" name="v{i}" value={String(filter.value ?? '')} />
-			{/each}
-			{#if currentSort}<input type="hidden" name="sort" value={currentSort} />{/if}
-			{#if data.group}<input type="hidden" name="group" value={data.group} />{/if}
-			<label for="view-name">Save current filters, sorts and grouping as a view</label>
-			<input id="view-name" name="view_name" placeholder="View name" required maxlength="80" />
-			<button class="btn small" type="submit">Save view</button>
-		</form>
-	{/if}
-
-	<div class="table-wrap">
-		<table>
-			<thead>
-				<tr>
-					{#if data.canEdit}
-						<th scope="col" class="pick">
-							<input
-								type="checkbox"
-								aria-label="Select all rows on this page"
-								checked={allSelected}
-								onchange={(e) => toggleAllRows(e.currentTarget.checked)}
-							/>
-						</th>
-					{/if}
-					{#each visible as prop (prop.id)}
-						<th scope="col">
-							<a href={sortHref(prop.name)} title="Sort by {prop.name}">{prop.name} <span class="sort-mark">{sortMark(prop.name)}</span></a>
-						</th>
-					{/each}
-				</tr>
-			</thead>
-			{#if sections}
-				{#each sections as section (section.key ?? EMPTY_GROUP_KEY)}
-					<tbody class="group-body">
-						<tr class="group-head">
-							<th scope="colgroup" colspan={visible.length + (data.canEdit ? 1 : 0)}>
-								{@render groupHead(section)}
-								<span class="group-label">{groupLabel(section)}</span>
-								<span class="group-count">{section.count}</span>
-							</th>
-						</tr>
-						{#each section.rows as row (row.id)}
-							{@render rowItem(row)}
-						{/each}
-					</tbody>
-				{/each}
-				{#if sections.length === 0}
-					<tbody><tr><td class="empty" colspan={visible.length + (data.canEdit ? 1 : 0)}>No rows match.</td></tr></tbody>
-				{/if}
+	{#if data.saved}
+		<div class="notice" role="status">
+			{#if undoTitle}
+				<span>Updated: {undoTitle}.</span>
+				<form method="post" action="?/undo" class="inline-form">
+					<input type="hidden" name="batch_id" value={data.batch} />
+					<button class="btn small" type="submit">Undo</button>
+				</form>
 			{:else}
-				<tbody>
-					{#each data.rows as row (row.id)}
-						{@render rowItem(row)}
-					{:else}
-						<tr><td class="empty" colspan={visible.length + (data.canEdit ? 1 : 0)}>No rows match.</td></tr>
-					{/each}
-				</tbody>
+				<span>Saved.</span>
 			{/if}
-			{#if data.aggregates}
-				<tfoot>
-					<tr>
-						{#if data.canEdit}<td class="pick"></td>{/if}
-						{#each visible as prop (prop.id)}
-							{#if prop.id === titleProp?.id}
-								<th scope="row" class="cell type-{prop.type}">{aggregateText(prop)}</th>
-							{:else}
-								<td class="cell type-{prop.type}">{aggregateText(prop)}</td>
-							{/if}
-						{/each}
-					</tr>
-				</tfoot>
+		</div>
+	{/if}
+
+	<!-- View Tabs -->
+	<div class="views-bar" role="tablist" aria-label="Database views">
+		<a class="tab" class:active={!data.view} href="/databases/{data.collection.id}?layout={data.layout}">All rows</a>
+		{#each data.views as v (v.id)}
+			<a class="tab" class:active={data.view === v.id} href="/databases/{data.collection.id}?view={v.id}">
+				<span class="tab-glyph" aria-hidden="true">{v.layout === 'board' ? '▤' : v.layout === 'gallery' ? '⊞' : '▦'}</span>
+				{v.name}
+			</a>
+		{/each}
+		{#if data.canEdit}
+			<button class="tab-action" type="button" onclick={() => (showSaveView = !showSaveView)}>+ Save view</button>
+			{#if selectedView}
+				<form method="post" action="?/deleteView" class="inline-form">
+					<input type="hidden" name="view_id" value={selectedView.id} />
+					<button class="tab-action danger" type="submit" title="Delete active view">Delete view</button>
+				</form>
 			{/if}
-		</table>
+		{/if}
 	</div>
 
-	<form class="card-sort" method="get" aria-label="Sort rows">
-		{#if data.view}<input type="hidden" name="view" value={data.view} />{/if}
-		{#each data.filters as filter, i (i)}
-			<input type="hidden" name="p{i}" value={filter.property} />
-			<input type="hidden" name="o{i}" value={filter.op} />
-			<input type="hidden" name="v{i}" value={String(filter.value ?? '')} />
-		{/each}
-		{#if data.groupParam !== null}<input type="hidden" name="group" value={data.groupParam ?? ''} />{/if}
-		{#if (data.collapsed as string[]).length}<input type="hidden" name="collapsed" value={collapsedParam(data.collapsed as string[])} />{/if}
-		<label for="card-sort">Sort</label>
-		<select id="card-sort" name="sort">
-			<option value="" selected={!currentSort}>Default</option>
-			{#each fields as prop (prop.id)}
-				<option value="{prop.name}:asc" selected={currentSort === `${prop.name}:asc`}>{prop.name} ↑</option>
-				<option value="{prop.name}:desc" selected={currentSort === `${prop.name}:desc`}>{prop.name} ↓</option>
+	{#if data.canEdit && showSaveView}
+		<form class="popover-panel" method="post" action="?/saveView">
+			{#if data.view}<input type="hidden" name="view" value={data.view} />{/if}
+			<input type="hidden" name="layout" value={data.layout} />
+			{#if data.boardBy}<input type="hidden" name="board_by" value={data.boardBy} />{/if}
+			{#if data.groupParam !== null}<input type="hidden" name="group" value={data.groupParam} />{/if}
+			{#each data.columns as c}<input type="hidden" name="col" value={c} />{/each}
+			{#if aggSerial()}<input type="hidden" name="agg" value={aggSerial()} />{/if}
+			{#each data.filters as f, i}
+				<input type="hidden" name="p{i}" value={f.property} />
+				<input type="hidden" name="o{i}" value={f.op} />
+				{#if f.value !== undefined}<input type="hidden" name="v{i}" value={String(f.value)} />{/if}
 			{/each}
-		</select>
-		<button class="btn small" type="submit">Apply</button>
-	</form>
-
-	<ul class="cards">
-		{#if sections}
-			{#each sections as section (section.key ?? EMPTY_GROUP_KEY)}
-				<li class="card-group-head">
-					<a href={hrefWith({ collapsed: toggleCollapsedKey(data.collapsed as string[], section.key) })}>
-						<span>{groupLabel(section)}</span>
-						<span class="group-count">{section.count}</span>
-					</a>
-				</li>
-				{#each section.rows as row (row.id)}
-					{@render cardItem(row)}
-				{/each}
-			{/each}
-			{#if sections.length === 0}
-				<li class="card empty">No rows match.</li>
-			{/if}
-		{:else}
-			{#each data.rows as row (row.id)}
-				{@render cardItem(row)}
-			{:else}
-				<li class="card empty">No rows match.</li>
-			{/each}
-		{/if}
-	</ul>
-
-	{#if data.canEdit && data.batches.length}
-		<section class="batches" aria-label="Recent bulk changes">
-			<h2>Recent bulk changes</h2>
-			<ul>
-				{#each data.batches as batch (batch.batch_id)}
-					<li>
-						<form method="post" action="?/undo">
-							<input type="hidden" name="batch_id" value={batch.batch_id} />
-							<time datetime={batch.at}>{batch.at.slice(0, 16).replace('T', ' ')} UTC</time>
-							<span class="muted">{batch.actor}</span>
-							<span>{batch.row_count} {batch.row_count === 1 ? 'row' : 'rows'}</span>
-							{#if batch.undone}
-								<span class="chip">undone</span>
-							{:else}
-								<button class="btn small" type="submit">Undo</button>
-							{/if}
-						</form>
-					</li>
-				{/each}
-			</ul>
-		</section>
+			{#if data.sorts[0]}<input type="hidden" name="sort" value="{data.sorts[0].property}:{data.sorts[0].direction}" />{/if}
+			<input name="view_name" required maxlength="80" placeholder="View name…" value={selectedView?.name ?? ''} />
+			<button class="btn small primary" type="submit">Save current view</button>
+			<button class="btn small" type="button" onclick={() => (showSaveView = false)}>Cancel</button>
+		</form>
 	{/if}
 
-	<footer class="pager">
-		<span class="muted">{first}–{last} of {data.total}</span>
-		{#if data.offset > 0}
-			<a class="btn small" href={hrefWith({ offset: String(Math.max(data.offset - data.limit, 0)) })}>Previous</a>
+	<!-- Notion-style single-row Toolbar -->
+	<div class="toolbar">
+		<div class="layout-switch" role="group" aria-label="View layout">
+			<a class="seg" class:active={data.layout === 'table'} href={urlWith({ layout: 'table', offset: null })}>Table</a>
+			<a class="seg" class:active={data.layout === 'board'} href={urlWith({ layout: 'board', bulk: null, offset: null })}>Board</a>
+			<a class="seg" class:active={data.layout === 'gallery'} href={urlWith({ layout: 'gallery', bulk: null, offset: null })}>Gallery</a>
+		</div>
+
+		<div class="quick-search">
+			<input
+				type="search"
+				bind:value={quickQ}
+				oninput={onQuickInput}
+				placeholder="Quick search rows…"
+				aria-label="Quick search rows"
+			/>
+		</div>
+
+		<div class="tool-buttons">
+			<button class="btn small" class:active={showFilter || filterCount > 0} type="button" onclick={() => (showFilter = !showFilter)}>
+				Filter{#if filterCount > 0} <span class="badge-n">{filterCount}</span>{/if}
+			</button>
+
+			{#if data.layout === 'board'}
+				<label class="inline-select-wrap">
+					<span class="sr-only">Board by</span>
+					<select
+						aria-label="Board lanes property"
+						value={data.boardBy}
+						onchange={(e) => goto(urlWith({ board_by: (e.currentTarget as HTMLSelectElement).value || null }))}
+					>
+						{#each boardableProps as bp (bp.name)}
+							<option value={bp.name}>By {bp.name}</option>
+						{/each}
+						{#if !boardableProps.length}<option value="">No select property</option>{/if}
+					</select>
+				</label>
+			{:else if data.layout === 'table'}
+				<label class="inline-select-wrap">
+					<span class="sr-only">Group by</span>
+					<select
+						aria-label="Group rows by"
+						value={data.group}
+						onchange={(e) => goto(urlWith({ group: (e.currentTarget as HTMLSelectElement).value, collapsed: null }))}
+					>
+						<option value="">Group: None</option>
+						{#each data.collection.properties.filter((p) => p.type !== 'rollup') as gp (gp.name)}
+							<option value={gp.name}>Group: {gp.name}</option>
+						{/each}
+					</select>
+				</label>
+			{/if}
+
+			<div class="popover-anchor">
+				<button class="btn small" class:active={showColumns} type="button" onclick={() => (showColumns = !showColumns)}>
+					Columns <span class="badge-n">{visibleProps.length}</span>
+				</button>
+				{#if showColumns}
+					<div class="cols-popover" role="region" aria-label="Visible columns">
+						{#each data.collection.properties as prop (prop.id)}
+							<label class="col-opt">
+								<input
+									type="checkbox"
+									checked={data.columns.includes(prop.name)}
+									disabled={prop.type === 'title'}
+									onchange={() => toggleColumn(prop.name)}
+								/>
+								<span>{prop.name}</span>
+								<small class="muted">{prop.type}</small>
+							</label>
+						{/each}
+						{#if data.colsExplicit}
+							<a class="btn small" href={urlWith({ cols: null })}>Reset</a>
+						{/if}
+					</div>
+				{/if}
+			</div>
+
+			{#if data.canEdit}
+				<button class="btn small" class:active={showAddProp} type="button" onclick={() => (showAddProp = !showAddProp)}>+ Property</button>
+			{/if}
+		</div>
+	</div>
+
+	{#if showFilter}
+		<form class="filter-panel" method="get">
+			{#if data.view}<input type="hidden" name="view" value={data.view} />{/if}
+			{#if data.layout !== 'table'}<input type="hidden" name="layout" value={data.layout} />{/if}
+			{#if data.sorts[0]}<input type="hidden" name="sort" value="{data.sorts[0].property}:{data.sorts[0].direction}" />{/if}
+			{#if data.groupParam !== null}<input type="hidden" name="group" value={data.groupParam} />{/if}
+			{#if data.q}<input type="hidden" name="q" value={data.q} />{/if}
+			{#each [0, 1, 2, 3, 4] as i}
+				{@const f = data.filters[i]}
+				<div class="frow">
+					<select name="p{i}" aria-label="Filter {i + 1} property">
+						<option value="">— field —</option>
+						{#each data.collection.properties.filter((p) => p.type !== 'rollup') as p (p.id)}
+							<option value={p.name} selected={f?.property === p.name}>{p.name}</option>
+						{/each}
+					</select>
+					<select name="o{i}" aria-label="Filter {i + 1} operator">
+						{#each data.ops as op}
+							<option value={op} selected={(f?.op ?? 'contains') === op}>{op.replaceAll('_', ' ')}</option>
+						{/each}
+					</select>
+					<input name="v{i}" value={f?.value ?? ''} placeholder="value" aria-label="Filter {i + 1} value" />
+				</div>
+			{/each}
+			<div class="factions">
+				<button class="btn small primary" type="submit">Apply filters</button>
+				<a class="btn small" href="/databases/{data.collection.id}{data.view ? `?view=${data.view}` : ''}">Reset</a>
+				<button class="btn small" type="button" onclick={() => (showFilter = false)}>Close</button>
+			</div>
+		</form>
+	{/if}
+
+	{#if data.canEdit && showAddProp}
+		<form class="popover-panel add-prop-panel" method="post" action="?/addProperty">
+			<label class="mini-field">
+				<span>Name</span>
+				<input name="name" required maxlength="80" placeholder="Property name" />
+			</label>
+			<label class="mini-field">
+				<span>Type</span>
+				<select name="type" bind:value={newPropType}>
+					{#each data.propertyTypes as pt}
+						<option value={pt}>{pt.replace('_', ' ')}</option>
+					{/each}
+				</select>
+			</label>
+			{#if newPropType === 'select' || newPropType === 'multi_select'}
+				<label class="mini-field wide">
+					<span>Options</span>
+					<input name="options" placeholder="Comma-separated options" />
+				</label>
+			{:else if newPropType === 'relation'}
+				<label class="mini-field wide">
+					<span>Target database</span>
+					<select name="target_collection_id" required>
+						{#each data.allCollections as col (col.id)}
+							<option value={col.id}>{col.name}</option>
+						{/each}
+					</select>
+				</label>
+			{:else if newPropType === 'rollup'}
+				<label class="mini-field">
+					<span>Relation</span>
+					<select name="relation_property" bind:value={newPropRel} required>
+						{#each relationProps as rp (rp.id)}
+							<option value={rp.name}>{rp.name}</option>
+						{/each}
+					</select>
+				</label>
+				<label class="mini-field">
+					<span>Function</span>
+					<select name="fn">
+						{#each data.rollupFns as fn}
+							<option value={fn}>{fn}</option>
+						{/each}
+					</select>
+				</label>
+				<label class="mini-field">
+					<span>Target property</span>
+					<select name="target_property">
+						<option value="">(row count)</option>
+						{#each rollupTargetProps as tp}
+							<option value={tp.name}>{tp.name} ({tp.type})</option>
+						{/each}
+					</select>
+				</label>
+			{/if}
+			<div class="mini-actions">
+				<button class="btn small primary" type="submit">Add property</button>
+				<button class="btn small" type="button" onclick={() => (showAddProp = false)}>Cancel</button>
+			</div>
+		</form>
+	{/if}
+
+	{#if data.filters.length}
+		<div class="active-chips" aria-label="Active filters">
+			{#each data.filters as f, idx (`${idx}-${f.property}-${f.op}`)}
+				<a class="chipchip" href={filterUrlWithout(idx)} title="Remove filter">
+					{f.property} {f.op.replaceAll('_', ' ')}{#if f.value !== undefined} “{String(f.value)}”{/if} ×
+				</a>
+			{/each}
+		</div>
+	{/if}
+
+	{#if data.canEdit && data.bulk && data.layout === 'table'}
+		<form id="bulk-form" class="bulk-bar" method="post" action="?/bulk">
+			<span class="bulk-count">{pickedCount} selected</span>
+			<button class="btn small" type="button" onclick={() => toggleAll(true)}>Select all</button>
+			<button class="btn small" type="button" onclick={() => toggleAll(false)}>Clear</button>
+			<select name="property" aria-label="Property to change" onchange={(e) => (bulkProp = (e.currentTarget as HTMLSelectElement).value)}>
+				{#each data.collection.properties.filter((p) => p.type !== 'title' && p.type !== 'rollup') as p (p.id)}
+					<option value={p.name} selected={p.name === bulkProperty?.name}>{p.name}</option>
+				{/each}
+			</select>
+			{#if bulkProperty}
+				{#if bulkProperty.type === 'checkbox'}
+					<select name="p:{bulkProperty.name}" aria-label={bulkProperty.name}>
+						<option value="1">Checked</option>
+						<option value="">Unchecked</option>
+					</select>
+				{:else if bulkProperty.type === 'select'}
+					<select name="p:{bulkProperty.name}" aria-label={bulkProperty.name}>
+						<option value="">(empty)</option>
+						{#each bulkProperty.options ?? [] as opt}<option value={opt}>{opt}</option>{/each}
+					</select>
+				{:else if bulkProperty.type === 'multi_select'}
+					<select name="p:{bulkProperty.name}" multiple size="2" aria-label={bulkProperty.name}>
+						{#each bulkProperty.options ?? [] as opt}<option value={opt}>{opt}</option>{/each}
+					</select>
+				{:else}
+					<input
+						name="p:{bulkProperty.name}"
+						type={bulkProperty.type === 'number' ? 'number' : bulkProperty.type === 'date' ? 'date' : 'text'}
+						step={bulkProperty.type === 'number' ? 'any' : undefined}
+						placeholder="New value (blank clears)"
+						aria-label={bulkProperty.name}
+					/>
+				{/if}
+			{/if}
+			{#each pickedIds as id (id)}
+				{@const row = rowById.get(id)}
+				<input type="hidden" name="row_id" value={id} />
+				{#if row}<input type="hidden" name="base:{id}" value={row.updated_at} />{/if}
+			{/each}
+			<button class="btn small primary" type="submit" disabled={pickedCount === 0}>Apply to {pickedCount}</button>
+		</form>
+	{/if}
+
+	<!-- MAIN CONTENT BY LAYOUT -->
+	{#if data.layout === 'board'}
+		{#if !boardProp}
+			<p class="notice">Add a <code>select</code> or <code>checkbox</code> property to display rows on a Kanban board.</p>
+		{:else}
+			<section class="board" aria-label="Kanban board by {boardProp.name}">
+				{#each boardLanes.filter((l) => l.key !== EMPTY_GROUP_KEY || l.rows.length > 0 || draggingRowId !== null) as lane (lane.key)}
+					<div
+						class="lane"
+						class:drop-over={dropLaneKey === lane.key}
+						ondragover={(e) => {
+							if (!data.canEdit) return;
+							e.preventDefault();
+							dropLaneKey = lane.key;
+						}}
+						ondragleave={() => {
+							if (dropLaneKey === lane.key) dropLaneKey = null;
+						}}
+						ondrop={(e) => void onLaneDrop(e, lane)}
+						role="region"
+						aria-label={lane.label}
+					>
+						<header class="lane-head">
+							<div class="lane-title">
+								{#if lane.key !== EMPTY_GROUP_KEY}
+									<span class="chip hue-{chipHue(lane.label)}">{lane.label}</span>
+								{:else}
+									<span class="muted">{lane.label}</span>
+								{/if}
+								<span class="lane-count">{lane.rows.length}</span>
+							</div>
+							<div class="lane-meta">
+								{#if lane.sum !== null && boardSumProp}
+									<span class="lane-sum">{boardSumProp.name}: {formatNumber(lane.sum)}</span>
+								{/if}
+								{#if data.canEdit}
+									<a
+										class="btn-mini"
+										href={urlWith({
+											new: '1',
+											row: null,
+											edit: null,
+											preset_prop: boardProp.name,
+											preset_val: lane.rawValue
+										})}
+										title="Add row to {lane.label}"
+									>+</a>
+								{/if}
+							</div>
+						</header>
+
+						<div class="lane-cards">
+							{#each lane.rows as r (r.id)}
+								<article
+									class="bcard"
+									draggable={data.canEdit}
+									ondragstart={(e) => onCardDragStart(e, r.id)}
+									ondragend={() => ((draggingRowId = null), (dropLaneKey = null))}
+								>
+									<a class="bcard-title" href={peekHref(r.id)}>
+										{rowTitle(r)}
+										{#if r.has_content}<span class="note-dot" title="Has Markdown note" aria-label="Has note">≡</span>{/if}
+									</a>
+									<div class="bcard-props">
+										{#each visibleProps.filter((p) => p.type !== 'title' && p.name !== boardProp.name).slice(0, 3) as p (p.id)}
+											{@const val = r.values[p.name]}
+											{#if p.type === 'relation' && r.resolved_relations?.[p.name]?.length}
+												<div class="bcard-kv">
+													<span class="k">{p.name}</span>
+													<span class="v rel-list">
+														{#each r.resolved_relations[p.name] as rel (rel.id)}
+															<a class="rel-pill" href="/databases/{rel.collection_id}?row={rel.id}">{rel.title}</a>
+														{/each}
+													</span>
+												</div>
+											{:else if val !== undefined && val !== null && val !== '' && (!Array.isArray(val) || val.length > 0)}
+												<div class="bcard-kv">
+													<span class="k">{p.name}</span>
+													<span class="v">
+														{#if p.type === 'select'}
+															<span class="chip hue-{chipHue(String(val))}">{String(val)}</span>
+														{:else if p.type === 'multi_select' && Array.isArray(val)}
+															{#each val as item}<span class="chip hue-{chipHue(String(item))}">{String(item)}</span>{/each}
+														{:else if p.type === 'rollup'}
+															<span class="rollup-val">∑ {formatCellPreview(val, p.type)}</span>
+														{:else}
+															{formatCellPreview(val, p.type)}
+														{/if}
+													</span>
+												</div>
+											{/if}
+										{/each}
+									</div>
+									{#if data.canEdit && boardLanes.length > 1}
+										<div class="bcard-move">
+											<select
+												aria-label="Move {rowTitle(r)} to lane"
+												value={lane.key}
+												onchange={(e) => {
+													const chosen = boardLanes.find((l) => l.key === (e.currentTarget as HTMLSelectElement).value);
+													if (chosen) void patchCellValue(r, boardProp.name, chosen.rawValue);
+												}}
+											>
+												{#each boardLanes as target (target.key)}
+													<option value={target.key}>{target.label}</option>
+												{/each}
+											</select>
+										</div>
+									{/if}
+								</article>
+							{/each}
+						</div>
+					</div>
+				{/each}
+			</section>
 		{/if}
-		{#if data.offset + data.limit < data.total}
-			<a class="btn small" href={hrefWith({ offset: String(data.offset + data.limit) })}>Next</a>
+	{:else if data.layout === 'gallery'}
+		{#if data.rows.length}
+			<section class="gallery" aria-label="Gallery view">
+				{#each data.rows as r (r.id)}
+					{@const accent = galleryAccentHue(r)}
+					<div class="gcard">
+						<div class="gcard-band {accent !== null ? `hue-${accent}` : ''}"></div>
+						<div class="gcard-body">
+							<a class="gcard-title" href={peekHref(r.id)}>
+								{rowTitle(r)}
+								{#if r.has_content}<span class="note-dot" title="Has Markdown note" aria-label="Has note">≡</span>{/if}
+							</a>
+							<dl class="gcard-props">
+								{#each visibleProps.filter((p) => p.type !== 'title').slice(0, 5) as p (p.id)}
+									{@const val = r.values[p.name]}
+									{#if p.type === 'relation' && r.resolved_relations?.[p.name]?.length}
+										<dt>{p.name}</dt>
+										<dd class="rel-list">
+											{#each r.resolved_relations[p.name] as rel (rel.id)}
+												<a class="rel-pill" href="/databases/{rel.collection_id}?row={rel.id}">{rel.title}</a>
+											{/each}
+										</dd>
+									{:else if val !== undefined && val !== null && val !== '' && (!Array.isArray(val) || val.length > 0)}
+										<dt>{p.name}</dt>
+										<dd>
+											{#if p.type === 'select'}
+												<span class="chip hue-{chipHue(String(val))}">{String(val)}</span>
+											{:else if p.type === 'multi_select' && Array.isArray(val)}
+												<span class="chips">{#each val as item}<span class="chip hue-{chipHue(String(item))}">{String(item)}</span>{/each}</span>
+											{:else if p.type === 'rollup'}
+												<span class="rollup-val">∑ {formatCellPreview(val, p.type)}</span>
+											{:else}
+												{formatCellPreview(val, p.type)}
+											{/if}
+										</dd>
+									{/if}
+								{/each}
+							</dl>
+						</div>
+					</div>
+				{/each}
+			</section>
+		{:else}
+			<p class="notice">No rows match.</p>
 		{/if}
-	</footer>
+	{:else}
+		<!-- TABLE VIEW -->
+		{#if data.rows.length || (data.groups && data.groups.length)}
+			{#if aggSummaries.length}
+				<p class="agg-bar muted" role="status">{aggSummaries.join(' · ')}</p>
+			{/if}
+			<div class="table-wrap">
+				<table>
+					<thead>
+						<tr>
+							{#if data.canEdit && data.bulk}
+								<th class="pick-col">
+									<input type="checkbox" aria-label="Select all visible rows" checked={allPicked} onchange={(e) => toggleAll((e.currentTarget as HTMLInputElement).checked)} />
+								</th>
+							{/if}
+							{#each visibleProps as prop (prop.id)}
+								{@const activeSort = data.sorts.find((s) => s.property === prop.name)}
+								<th>
+									<a href={sortHref(prop.name)} class="th-sort">
+										<span>{prop.name}</span>
+										{#if prop.type === 'rollup'}<small class="type-tag">∑</small>{/if}
+										{#if activeSort}<span class="sort-dir">{activeSort.direction === 'asc' ? '↑' : '↓'}</span>{/if}
+									</a>
+								</th>
+							{/each}
+						</tr>
+					</thead>
+					<tbody>
+						{#each sections as sec (sec.key)}
+							{#if data.groups && groupProp}
+								<tr class="group-row">
+									<td colspan={visibleProps.length + (data.canEdit && data.bulk ? 1 : 0)}>
+										<a class="group-toggle" href={collapseHref(sec.key)} aria-expanded={!sec.collapsed}>
+											<span class="caret" aria-hidden="true">{sec.collapsed ? '▸' : '▾'}</span>
+											<span class="group-label">{sec.label}</span>
+											<span class="group-count">{sec.count}</span>
+										</a>
+									</td>
+								</tr>
+							{/if}
+							{#each sec.rows as r (r.id)}
+								<tr class:picked={!!selected[r.id]}>
+									{#if data.canEdit && data.bulk}
+										<td class="pick-col">
+											<input type="checkbox" aria-label="Select {rowTitle(r)}" checked={!!selected[r.id]} onchange={(e) => toggleOne(r.id, (e.currentTarget as HTMLInputElement).checked)} />
+										</td>
+									{/if}
+									{#each visibleProps as prop (prop.id)}
+										{@const val = r.values[prop.name]}
+										{@const isInline = inlineCell?.rowId === r.id && inlineCell?.propName === prop.name}
+										<td
+											class:num={prop.type === 'number' || prop.type === 'rollup'}
+											ondblclick={() => startInlineEdit(r, prop)}
+										>
+											{#if prop.type === 'title'}
+												<a class="row-title-link" href={peekHref(r.id)}>
+													<span>{rowTitle(r)}</span>
+													{#if r.has_content}<span class="note-dot" title="Has Markdown note" aria-label="Has note">≡</span>{/if}
+												</a>
+											{:else if prop.type === 'checkbox'}
+												{#if data.canEdit && !data.bulk}
+													<input
+														type="checkbox"
+														aria-label={prop.name}
+														checked={!!val}
+														onchange={(e) => void patchCellValue(r, prop.name, (e.currentTarget as HTMLInputElement).checked)}
+													/>
+												{:else}
+													{val ? '✓' : '—'}
+												{/if}
+											{:else if prop.type === 'select'}
+												{#if data.canEdit && !data.bulk}
+													<select
+														class="inline-select {val ? `hue-${chipHue(String(val))}` : ''}"
+														aria-label={prop.name}
+														value={typeof val === 'string' ? val : ''}
+														onchange={(e) => void patchCellValue(r, prop.name, (e.currentTarget as HTMLSelectElement).value)}
+													>
+														<option value="">—</option>
+														{#each prop.options ?? [] as opt}
+															<option value={opt}>{opt}</option>
+														{/each}
+													</select>
+												{:else if val}
+													<span class="chip hue-{chipHue(String(val))}">{String(val)}</span>
+												{/if}
+											{:else if prop.type === 'multi_select' && Array.isArray(val)}
+												<span class="chips">
+													{#each val as item}<span class="chip hue-{chipHue(String(item))}">{String(item)}</span>{/each}
+												</span>
+											{:else if prop.type === 'relation'}
+												{@const rels = (r.resolved_relations?.[prop.name] ?? []) as ResolvedRelation[]}
+												<span class="rel-list">
+													{#each rels as rel (rel.id)}
+														<a class="rel-pill" href="/databases/{rel.collection_id}?row={rel.id}">{rel.title}</a>
+													{/each}
+												</span>
+											{:else if prop.type === 'rollup'}
+												<span class="rollup-val">{formatCellPreview(val, prop.type)}</span>
+											{:else if isInline && inlineCell}
+												<!-- svelte-ignore a11y_autofocus -- focus stays in the inline cell the user clicked -->
+												<input
+													class="inline-input"
+													autofocus
+													type={prop.type === 'number' ? 'number' : prop.type === 'date' ? 'date' : 'text'}
+													step={prop.type === 'number' ? 'any' : undefined}
+													bind:value={inlineCell.value}
+													onblur={() => void commitInlineEdit()}
+													onkeydown={(e) => {
+														if (e.key === 'Enter') {
+															e.preventDefault();
+															void commitInlineEdit();
+														} else if (e.key === 'Escape') {
+															inlineCell = null;
+														}
+													}}
+												/>
+											{:else if prop.type === 'url' && typeof val === 'string' && val}
+												<span class="cell-wrap">
+													<a href={val} target="_blank" rel="noopener noreferrer">{val}</a>
+													{#if data.canEdit && !data.bulk}
+														<button class="cell-edit-btn" type="button" onclick={() => startInlineEdit(r, prop)} aria-label="Edit {prop.name}">✎</button>
+													{/if}
+												</span>
+											{:else if prop.type === 'email' && typeof val === 'string' && val}
+												<span class="cell-wrap">
+													<a href="mailto:{val}">{val}</a>
+													{#if data.canEdit && !data.bulk}
+														<button class="cell-edit-btn" type="button" onclick={() => startInlineEdit(r, prop)} aria-label="Edit {prop.name}">✎</button>
+													{/if}
+												</span>
+											{:else}
+												<span class="cell-wrap">
+													<span>{formatCellPreview(val, prop.type)}</span>
+													{#if data.canEdit && !data.bulk}
+														<button class="cell-edit-btn" type="button" onclick={() => startInlineEdit(r, prop)} aria-label="Edit {prop.name}">✎</button>
+													{/if}
+												</span>
+											{/if}
+										</td>
+									{/each}
+								</tr>
+							{/each}
+						{/each}
+					</tbody>
+					<tfoot>
+						<tr class="agg-footer">
+							{#if data.canEdit && data.bulk}<td></td>{/if}
+							{#each visibleProps as prop (prop.id)}
+								{@const currentFn = data.activeAggregates[prop.name] ?? 'none'}
+								{@const computed = data.aggregates?.[prop.name]}
+								<td class:num={prop.type === 'number' || prop.type === 'rollup'}>
+									<div class="foot-cell">
+										{#if computed && computed.value !== null}
+											<span class="foot-val">{formatAgg(computed)}</span>
+										{/if}
+										<select
+											class="agg-select"
+											aria-label="Aggregate {prop.name}"
+											value={currentFn}
+											onchange={(e) => setAggregate(prop.name, (e.currentTarget as HTMLSelectElement).value)}
+										>
+											<option value="none">Calculate…</option>
+											{#each data.aggregateFns.filter((fn) => aggregateAllowedFor(fn, prop.type)) as fn}
+												<option value={fn}>{fn.replace('_', ' ')}</option>
+											{/each}
+										</select>
+									</div>
+								</td>
+							{/each}
+						</tr>
+					</tfoot>
+				</table>
+			</div>
+
+			<!-- Mobile cards below 640px -->
+			<ul class="cards" aria-label="Rows">
+				{#each sections as sec (sec.key)}
+					{#if data.groups && groupProp}
+						<li class="group-card">
+							<a class="group-toggle" href={collapseHref(sec.key)} aria-expanded={!sec.collapsed}>
+								<span class="caret" aria-hidden="true">{sec.collapsed ? '▸' : '▾'}</span>
+								<span class="group-label">{sec.label}</span>
+								<span class="group-count">{sec.count}</span>
+							</a>
+						</li>
+					{/if}
+					{#each sec.rows as r (r.id)}
+						<li class="card" class:picked={!!selected[r.id]}>
+							<div class="card-head">
+								{#if data.canEdit && data.bulk}
+									<input type="checkbox" aria-label="Select {rowTitle(r)}" checked={!!selected[r.id]} onchange={(e) => toggleOne(r.id, (e.currentTarget as HTMLInputElement).checked)} />
+								{/if}
+								<a class="card-title" href={peekHref(r.id)}>
+									{rowTitle(r)}
+									{#if r.has_content}<span class="note-dot">≡</span>{/if}
+								</a>
+							</div>
+							<dl>
+								{#each visibleProps.filter((p) => p.type !== 'title') as prop (prop.id)}
+									{@const val = r.values[prop.name]}
+									{#if prop.type === 'relation' && r.resolved_relations?.[prop.name]?.length}
+										<dt>{prop.name}</dt>
+										<dd class="rel-list">
+											{#each r.resolved_relations[prop.name] as rel (rel.id)}
+												<a class="rel-pill" href="/databases/{rel.collection_id}?row={rel.id}">{rel.title}</a>
+											{/each}
+										</dd>
+									{:else if val !== undefined && val !== null && val !== '' && (!Array.isArray(val) || val.length > 0)}
+										<dt>{prop.name}</dt>
+										<dd>
+											{#if prop.type === 'select'}
+												<span class="chip hue-{chipHue(String(val))}">{String(val)}</span>
+											{:else if prop.type === 'multi_select' && Array.isArray(val)}
+												<span class="chips">{#each val as item}<span class="chip hue-{chipHue(String(item))}">{String(item)}</span>{/each}</span>
+											{:else}
+												{formatCellPreview(val, prop.type)}
+											{/if}
+										</dd>
+									{/if}
+								{/each}
+							</dl>
+						</li>
+					{/each}
+				{/each}
+			</ul>
+
+			{#if !data.q && data.total > data.rows.length}
+				<p class="pager">
+					<span>Showing {data.offset + 1}–{Math.min(data.offset + data.limit, data.total)} of {data.total}</span>
+					{#if data.offset > 0}<a class="btn small" href={urlWith({ offset: String(Math.max(0, data.offset - data.limit)) })}>Prev</a>{/if}
+					{#if data.offset + data.limit < data.total}<a class="btn small" href={urlWith({ offset: String(data.offset + data.limit) })}>Next</a>{/if}
+				</p>
+			{/if}
+		{:else}
+			<p class="notice">No rows match.</p>
+		{/if}
+	{/if}
 </article>
+
+<!-- ROW SIDE-PEEK DRAWER -->
+{#if peekOpen}
+	<div class="peek-layer" role="presentation" onclick={() => goto(closePeekHref())}>
+		<!-- svelte-ignore a11y_click_events_have_key_events -- stops propagation to backdrop -->
+		<div
+			class="peek"
+			role="dialog"
+			aria-modal="true"
+			aria-label={data.creating ? 'New row' : data.peek ? rowTitle(data.peek.row) : 'Row details'}
+			tabindex="-1"
+			onclick={(e) => e.stopPropagation()}
+		>
+			<header class="peek-head">
+				<div>
+					<p class="eyebrow">{data.collection.name}</p>
+					<h2>{data.creating ? 'New row' : data.peek ? rowTitle(data.peek.row) : 'Row'}</h2>
+				</div>
+				<a class="btn small" href={closePeekHref()}>Close</a>
+			</header>
+
+			<div class="peek-body">
+				{#if data.canEdit}
+					<form method="post" action="?/save" class="peek-form">
+						{#if data.peek}
+							<input type="hidden" name="row_id" value={data.peek.row.id} />
+							<input type="hidden" name="base_updated_at" value={data.peek.row.updated_at} />
+						{/if}
+
+						<div class="peek-props">
+							{#each data.collection.properties as prop (prop.id)}
+								{@const val = peekDefaultVal(prop)}
+								<div class="peek-field">
+									<label for="f-{prop.name}">{prop.name} <small class="muted">{prop.type.replace('_', ' ')}</small></label>
+									{#if prop.type === 'rollup'}
+										<div class="rollup-ro">∑ {formatCellPreview(val, prop.type) || '—'}</div>
+									{:else if prop.type === 'relation' && prop.config && 'target_collection_id' in prop.config}
+										{@const targetId = prop.config.target_collection_id}
+										{@const targets = data.relationTargets[targetId] ?? []}
+										{@const chosen = Array.isArray(val) ? new Set(val.map(String)) : new Set()}
+										<div class="rel-picker" aria-label="{prop.name} relations to {colTitle(targetId)}">
+											{#if targets.length}
+												{#each targets as tgt (tgt.id)}
+													<label class="rel-opt">
+														<input type="checkbox" name="p:{prop.name}" value={tgt.id} checked={chosen.has(tgt.id)} />
+														<span>{tgt.title}</span>
+													</label>
+												{/each}
+											{:else}
+												<span class="muted">No rows in {colTitle(targetId)} yet.</span>
+											{/if}
+										</div>
+									{:else if prop.type === 'checkbox'}
+										<label class="check-opt">
+											<input id="f-{prop.name}" type="checkbox" name="p:{prop.name}" value="1" checked={Boolean(val)} />
+											<span>Checked</span>
+										</label>
+									{:else if prop.type === 'select'}
+										<select id="f-{prop.name}" name="p:{prop.name}">
+											<option value="">(empty)</option>
+											{#each prop.options ?? [] as opt}
+												<option value={opt} selected={val === opt}>{opt}</option>
+											{/each}
+										</select>
+									{:else if prop.type === 'multi_select'}
+										<div class="ms-picker">
+											{#each prop.options ?? [] as opt}
+												<label class="rel-opt">
+													<input type="checkbox" name="p:{prop.name}" value={opt} checked={Array.isArray(val) && val.includes(opt)} />
+													<span class="chip hue-{chipHue(opt)}">{opt}</span>
+												</label>
+											{/each}
+										</div>
+									{:else}
+										<input
+											id="f-{prop.name}"
+											name="p:{prop.name}"
+											type={prop.type === 'number' ? 'number' : prop.type === 'date' ? 'date' : prop.type === 'url' ? 'url' : prop.type === 'email' ? 'email' : 'text'}
+											step={prop.type === 'number' ? 'any' : undefined}
+											value={val === null || val === undefined ? '' : String(val)}
+											required={prop.type === 'title'}
+										/>
+									{/if}
+								</div>
+							{/each}
+						</div>
+
+						<section class="peek-note">
+							<div class="note-tabs">
+								<span>Row note <small class="muted">(Markdown)</small></span>
+								<div class="note-tab-btns">
+									<button type="button" class="btn-mini" class:active={noteTab === 'write'} onclick={() => (noteTab = 'write')}>Write</button>
+									<button type="button" class="btn-mini" class:active={noteTab === 'preview'} onclick={() => (noteTab = 'preview')}>Preview</button>
+								</div>
+							</div>
+							<textarea
+								name="content"
+								rows="8"
+								hidden={noteTab !== 'write'}
+								bind:value={noteDraft}
+								placeholder="Rich Markdown notes, [[wikilinks]], lists, code blocks…"
+							></textarea>
+							{#if noteTab === 'preview'}
+								<div class="note-preview md">
+									{#if data.peek?.renderedContent && noteDraft === (data.peek.row.content ?? '')}
+										{@html data.peek.renderedContent}
+									{:else if noteDraft.trim()}
+										<pre class="note-raw">{noteDraft}</pre>
+										<p class="muted">Save changes to render updated Markdown and [[wikilinks]].</p>
+									{:else}
+										<p class="muted">No note yet.</p>
+									{/if}
+								</div>
+							{/if}
+						</section>
+
+						<div class="peek-actions">
+							<button class="btn primary" type="submit">{data.creating ? 'Create row' : 'Save changes'}</button>
+							<a class="btn" href={closePeekHref()}>Cancel</a>
+						</div>
+					</form>
+					{#if data.peek}
+						<form method="post" action="?/delete" class="peek-delete">
+							<input type="hidden" name="row_id" value={data.peek.row.id} />
+							<button class="btn danger" type="submit">Delete row</button>
+						</form>
+					{/if}
+				{:else if data.peek}
+					<!-- Read-only side peek -->
+					<dl class="peek-ro-props">
+						{#each data.collection.properties as prop (prop.id)}
+							{@const val = data.peek.row.values[prop.name]}
+							<dt>{prop.name}</dt>
+							<dd>
+								{#if prop.type === 'relation' && data.peek.row.resolved_relations?.[prop.name]?.length}
+									<span class="rel-list">
+										{#each data.peek.row.resolved_relations[prop.name] as rel (rel.id)}
+											<a class="rel-pill" href="/databases/{rel.collection_id}?row={rel.id}">{rel.title}</a>
+										{/each}
+									</span>
+								{:else if prop.type === 'select' && val}
+									<span class="chip hue-{chipHue(String(val))}">{String(val)}</span>
+								{:else if prop.type === 'multi_select' && Array.isArray(val)}
+									<span class="chips">{#each val as item}<span class="chip hue-{chipHue(String(item))}">{String(item)}</span>{/each}</span>
+								{:else if prop.type === 'rollup'}
+									<span class="rollup-val">∑ {formatCellPreview(val, prop.type) || '—'}</span>
+								{:else}
+									{formatCellPreview(val, prop.type) || '—'}
+								{/if}
+							</dd>
+						{/each}
+					</dl>
+					{#if data.peek.renderedContent}
+						<section class="peek-note-ro">
+							<h3>Note</h3>
+							<div class="md">{@html data.peek.renderedContent}</div>
+						</section>
+					{/if}
+				{/if}
+
+				{#if data.peek?.backlinks.length}
+					<section class="peek-section">
+						<h3>Referenced by <span class="muted">{data.peek.backlinks.length}</span></h3>
+						<ul class="peek-bl">
+							{#each data.peek.backlinks as bl (`${bl.collection_id}-${bl.row_id}-${bl.property_name}`)}
+								<li>
+									<a href="/databases/{bl.collection_id}?row={bl.row_id}">{bl.title}</a>
+									<span class="muted">{bl.collection_name} · {bl.property_name}</span>
+								</li>
+							{/each}
+						</ul>
+					</section>
+				{/if}
+
+				{#if data.peek?.revisions.length}
+					<details class="peek-section peek-history">
+						<summary>Revision history ({data.peek.revisions.length})</summary>
+						<ul class="rev-list">
+							{#each data.peek.revisions as rev (String(rev.id ?? rev.at))}
+								<li>
+									<span class="rev-time">{String(rev.at ?? '').slice(0, 16).replace('T', ' ')}</span>
+									<span class="rev-act">{String(rev.action ?? '')}</span>
+									<span class="muted">by {String(rev.actor ?? 'unknown')}</span>
+								</li>
+							{/each}
+						</ul>
+					</details>
+				{/if}
+			</div>
+		</div>
+	</div>
+{/if}
 
 <style>
 	.database { max-width: 100%; }
-	.db-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
-	.eyebrow { margin: 0; font: 700 0.72rem var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
-	.eyebrow a { color: inherit; }
-	.db-head h1 { margin: 0.15rem 0 0.6rem; display: flex; align-items: center; gap: 0.5rem; }
-	.db-icon { font-size: 1.1rem; }
-	.db-count { margin: 0 0 0.7rem; color: var(--muted); font: 0.8rem var(--mono); }
-	.views { display: flex; gap: 0.25rem; flex-wrap: wrap; border-bottom: 1px solid var(--border); margin-bottom: 0.8rem; }
-	.views a { padding: 0.35rem 0.7rem; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
-	.views a:hover { color: var(--fg); text-decoration: none; }
-	.views a.active { color: var(--fg); border-bottom-color: var(--accent); font-weight: 700; }
-	.filters { display: grid; gap: 0.5rem; margin: 0 0 1rem; }
-	.filter-row { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(7rem, 0.8fr) minmax(8rem, 1.2fr); gap: 0.4rem; }
-	.filters select, .filters input { width: 100%; min-height: 34px; padding: 0.3rem 0.5rem; color: var(--fg); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
-	.filter-actions { display: flex; gap: 0.4rem; }
-	.save-view { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; margin: 0 0 1rem; }
-	.save-view label { color: var(--muted); font: 700 0.7rem var(--mono); letter-spacing: 0.05em; text-transform: uppercase; }
-	.save-view input { min-height: 30px; padding: 0.25rem 0.5rem; color: var(--fg); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
-	.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
-	table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
-	th, td { text-align: left; padding: 0.45rem 0.7rem; border-bottom: 1px solid var(--border); vertical-align: top; }
-	th { position: sticky; top: 0; background: var(--panel); font: 700 0.72rem var(--mono); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); white-space: nowrap; z-index: 1; }
-	th a { color: inherit; }
-	tbody th { position: static; z-index: auto; background: none; font: inherit; text-transform: none; letter-spacing: normal; white-space: normal; color: var(--fg); }
-	tbody th a { color: var(--link); }
-	.database :is(a, button, select, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-	tbody tr:hover :is(td, th) { background: color-mix(in srgb, var(--fg) 4%, transparent); }
-	.type-number { text-align: right; font-variant-numeric: tabular-nums; }
-	.type-title { min-width: 12rem; }
-	.type-text { min-width: 14rem; max-width: 32rem; }
-	.chip { display: inline-block; border: 1px solid var(--border); border-radius: 999px; padding: 0 7px; margin: 1px 2px 1px 0; font-size: 0.78rem; color: var(--muted); }
-	.chips { display: inline-flex; flex-wrap: wrap; gap: 2px; }
-	.checkbox .checked, .type-checkbox .checked { color: var(--hl-string); font-weight: 700; }
-	.empty { text-align: center; color: var(--muted); padding: 1.4rem; }
-	.card-sort, .cards { display: none; }
-	.pager { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.8rem; }
-	.head-actions { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.7rem; }
-	.db-count { margin: 0; }
-	.notice { padding: 0.55rem 0.8rem; border-left: 3px solid var(--accent); background: var(--panel); margin: 0 0 0.8rem; }
-	.notice.ok { border-left-color: var(--hl-string); }
+	.db-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: 0.75rem; }
+	.eyebrow { margin: 0; font: 700 0.72rem var(--mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); display: flex; align-items: center; gap: 0.4rem; }
+	.count-pill { font-weight: 400; text-transform: none; }
+	.db-header h1 { margin: 0.15rem 0 0; display: flex; align-items: center; gap: 0.45rem; }
+	.db-ico { font-size: 0.9em; }
+	.db-head-actions { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
+
+	.notice { padding: 0.55rem 0.8rem; border-left: 3px solid var(--accent); background: var(--panel); margin-bottom: 0.75rem; display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
 	.notice.bad { border-left-color: var(--danger); }
-	.editor { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 0.8rem 0.9rem; margin: 0 0 1rem; }
-	.editor h2 { margin: 0 0 0.6rem; font-size: 0.8rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
-	.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.6rem 0.8rem; }
-	.field { display: flex; flex-direction: column; gap: 0.2rem; min-width: 0; }
-	.field > span { font: 700 0.7rem var(--mono); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-	.field input[type='text'], .field input[type='number'], .field input[type='date'], .field input[type='url'], .field input[type='email'], .field select {
-		width: 100%; min-height: 34px; padding: 0.3rem 0.5rem; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font: inherit;
-	}
-	.field .multi { display: flex; flex-wrap: wrap; gap: 0.35rem 0.8rem; min-height: 34px; align-items: center; }
-	.field .check { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.85rem; }
-	.field input[type='checkbox'] { width: 16px; height: 16px; accent-color: var(--accent); }
-	.editor-actions { display: flex; gap: 0.4rem; margin-top: 0.8rem; flex-wrap: wrap; }
+	.inline-form { display: inline-flex; align-items: center; }
 
-	/* Bulk edit: the panel the selection bar opens, plus the tick column in table and cards. */
-	.bulk { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 0.7rem 0.9rem; margin: 0 0 1rem; display: grid; gap: 0.7rem; }
-	.bulk-bar { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
-	.bulk-count { font: 700 0.74rem var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
-	.bulk-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.6rem 0.8rem; }
-	.bulk-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
-	.pick { width: 2.4rem; text-align: center; }
-	.pick input[type='checkbox'], .card-pick input[type='checkbox'] { width: 16px; height: 16px; accent-color: var(--accent); vertical-align: middle; }
-	.card-pick { display: inline-flex; align-items: center; margin-right: 0.25rem; }
-	tr.selected :is(td, th), .card.selected { background: color-mix(in srgb, var(--accent) 9%, transparent); }
-	.batches { margin: 1rem 0 0; border-top: 1px solid var(--border); padding-top: 0.7rem; }
-	.batches h2 { margin: 0 0 0.5rem; font: 700 0.72rem var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
-	.batches ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.4rem; }
-	.batches form { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; font-size: 0.85rem; }
-	.batches time { font: 0.78rem var(--mono); color: var(--muted); }
-	.saved-row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
-	.title-cell { display: inline-flex; align-items: baseline; gap: 0.6rem; }
-	.edit-link { font-size: 0.72rem; color: var(--muted); opacity: 0; }
-	tr:hover .edit-link, .edit-link:focus-visible { opacity: 1; }
-	@media (hover: none) { .edit-link { opacity: 1; } }
+	/* Views strip */
+	.views-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; border-bottom: 1px solid var(--border); padding-bottom: 0.45rem; margin-bottom: 0.65rem; }
+	.tab { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.28rem 0.65rem; border-radius: 6px; font: 0.8rem var(--mono); color: var(--muted); text-decoration: none; border: 1px solid transparent; }
+	.tab:hover { color: var(--fg); background: var(--panel); text-decoration: none; }
+	.tab.active { color: var(--fg); background: var(--panel); border-color: var(--border); font-weight: 700; }
+	.tab-glyph { font-size: 0.75rem; opacity: 0.8; }
+	.tab-action { background: none; border: 0; font: 0.76rem var(--mono); color: var(--muted); cursor: pointer; padding: 0.28rem 0.5rem; border-radius: 6px; }
+	.tab-action:hover { color: var(--accent); background: var(--panel); }
+	.tab-action.danger:hover { color: var(--danger); }
 
-	/* Grouped table: a header row opens each group's tbody, a footer row carries the aggregates. */
-	.group-body { border-top: 1px solid var(--border); }
-	.group-head th { background: color-mix(in srgb, var(--fg) 3%, transparent); font-weight: 400; padding: 0.3rem 0.7rem; }
-	.group-toggle { color: var(--muted); text-decoration: none; margin-right: 0.45rem; font: 700 0.8rem var(--mono); }
-	.group-toggle:hover { color: var(--fg); text-decoration: none; }
-	.group-label { font-weight: 700; overflow-wrap: anywhere; white-space: normal; }
-	.group-count { display: inline-block; margin-left: 0.45rem; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; font: 700 0.68rem var(--mono); color: var(--muted); }
-	tfoot th, tfoot td { position: static; background: var(--panel); border-top: 2px solid var(--border); border-bottom: none; font: 700 0.78rem var(--mono); color: var(--fg); text-transform: none; letter-spacing: normal; white-space: normal; }
+	/* Single-row toolbar */
+	.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.65rem; }
+	.layout-switch { display: inline-flex; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+	.seg { padding: 0.2rem 0.55rem; border-radius: 6px; font: 0.76rem var(--mono); color: var(--muted); text-decoration: none; }
+	.seg:hover { color: var(--fg); text-decoration: none; }
+	.seg.active { background: var(--fg); color: var(--bg); font-weight: 700; }
 
-	/* Under 640px a card list replaces the table; filters and sort stay the same server-side query. */
+	.quick-search { flex: 1 1 11rem; max-width: 18rem; min-width: 8rem; }
+	.quick-search input { width: 100%; min-height: 32px; padding: 0.25rem 0.6rem; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--fg); font: 0.85rem var(--sans); }
+	.tool-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+	.inline-select-wrap select { min-height: 32px; padding: 0.2rem 0.5rem; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--fg); font: 0.78rem var(--mono); }
+	.badge-n { display: inline-grid; place-items: center; min-width: 1.15em; padding: 0 0.3em; border-radius: 999px; background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--accent); font-size: 0.72rem; }
+	.btn.active { border-color: var(--accent); color: var(--accent); }
+	.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+
+	.popover-anchor { position: relative; }
+	.cols-popover { position: absolute; right: 0; top: calc(100% + 4px); z-index: 25; min-width: 13rem; max-height: 20rem; overflow-y: auto; padding: 0.5rem; background: var(--panel); border: 1px solid var(--border); border-radius: 9px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28); display: grid; gap: 0.25rem; }
+	.col-opt { display: flex; align-items: center; gap: 0.45rem; font: 0.8rem var(--mono); padding: 0.2rem 0.3rem; border-radius: 5px; cursor: pointer; }
+	.col-opt:hover { background: var(--bg); }
+	.col-opt small { margin-left: auto; font-size: 0.68rem; }
+
+	.popover-panel, .filter-panel { padding: 0.65rem 0.8rem; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); margin-bottom: 0.75rem; display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: flex-end; }
+	.popover-panel input, .filter-panel input, .filter-panel select, .popover-panel select { min-height: 32px; padding: 0.25rem 0.5rem; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--fg); font: inherit; }
+	.filter-panel { flex-direction: column; align-items: stretch; }
+	.frow { display: grid; grid-template-columns: 1fr 0.8fr 1fr; gap: 0.4rem; }
+	.factions { display: flex; gap: 0.4rem; }
+	.mini-field { display: flex; flex-direction: column; gap: 0.2rem; min-width: 8rem; }
+	.mini-field.wide { min-width: 13rem; flex: 1; }
+	.mini-field > span { font: 700 0.68rem var(--mono); text-transform: uppercase; color: var(--muted); }
+	.mini-actions { display: flex; gap: 0.35rem; }
+
+	.active-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.65rem; }
+	.active-chips .chipchip { text-decoration: none; }
+
+	/* Table */
+	.agg-bar { margin: 0 0 0.45rem; font: 0.78rem var(--mono); }
+	.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+	table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+	th, td { padding: 0.45rem 0.65rem; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+	thead th { background: var(--bg); font: 700 0.72rem var(--mono); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); white-space: nowrap; }
+	.th-sort { display: inline-flex; align-items: center; gap: 0.3rem; color: inherit; text-decoration: none; }
+	.th-sort:hover { color: var(--fg); text-decoration: none; }
+	.type-tag { opacity: 0.75; }
+	.sort-dir { color: var(--accent); }
+	tbody tr:hover { background: color-mix(in srgb, var(--accent) 4%, transparent); }
+	tbody tr.picked { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+	td.num { text-align: right; font: 0.84rem var(--mono); font-variant-numeric: tabular-nums; }
+	.pick-col { width: 2.2rem; text-align: center; }
+
+	.row-title-link { display: inline-flex; align-items: center; gap: 0.4rem; font-weight: 600; color: var(--fg); }
+	.row-title-link:hover { color: var(--link); }
+	.note-dot { display: inline-grid; place-items: center; font: 700 0.72rem var(--mono); color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 0.25rem; line-height: 1.2; }
+
+	.chips, .rel-list { display: inline-flex; flex-wrap: wrap; gap: 0.25rem; }
+	.rel-pill { display: inline-flex; align-items: center; padding: 0.06rem 0.45rem; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--link) 40%, var(--border)); background: color-mix(in srgb, var(--link) 10%, var(--bg)); color: var(--link); font: 0.76rem var(--mono); text-decoration: none; max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.rel-pill:hover { border-color: var(--link); text-decoration: none; }
+	.rollup-val { font: 0.82rem var(--mono); color: var(--accent); font-variant-numeric: tabular-nums; }
+
+	.inline-select { font: 0.74rem var(--mono); padding: 0.1rem 0.45rem; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); max-width: 11rem; cursor: pointer; }
+	.inline-select[class*='hue-'] { color: var(--hue); background: color-mix(in srgb, var(--hue) 14%, var(--bg)); border-color: color-mix(in srgb, var(--hue) 38%, var(--border)); }
+	.inline-select.hue-0 { --hue: var(--h0); }
+	.inline-select.hue-1 { --hue: var(--h1); }
+	.inline-select.hue-2 { --hue: var(--h2); }
+	.inline-select.hue-3 { --hue: var(--h3); }
+	.inline-select.hue-4 { --hue: var(--h4); }
+	.inline-select.hue-5 { --hue: var(--h5); }
+	.inline-select.hue-6 { --hue: var(--h6); }
+	.inline-select.hue-7 { --hue: var(--h7); }
+
+	.cell-wrap { display: inline-flex; align-items: center; gap: 0.35rem; max-width: 100%; }
+	.cell-edit-btn { opacity: 0; border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 0.78rem; padding: 0 0.2rem; }
+	td:hover .cell-edit-btn, .cell-edit-btn:focus-visible { opacity: 1; }
+	.inline-input { width: 100%; min-width: 6rem; padding: 0.18rem 0.4rem; border: 1px solid var(--accent); border-radius: 5px; background: var(--bg); color: var(--fg); font: inherit; }
+
+	.group-row td { background: color-mix(in srgb, var(--panel) 70%, var(--bg)); font-weight: 700; }
+	.group-toggle { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--fg); text-decoration: none; }
+	.group-count { font: 0.72rem var(--mono); color: var(--muted); }
+
+	tfoot .agg-footer td { background: var(--bg); border-bottom: 0; border-top: 1px solid var(--border); padding: 0.35rem 0.5rem; }
+	.foot-cell { display: flex; flex-direction: column; gap: 0.15rem; align-items: flex-start; }
+	td.num .foot-cell { align-items: flex-end; }
+	.foot-val { font: 700 0.76rem var(--mono); color: var(--fg); }
+	.agg-select { border: 0; background: transparent; color: var(--muted); font: 0.72rem var(--mono); padding: 0.1rem 0; cursor: pointer; }
+	.agg-select:hover { color: var(--accent); }
+
+	/* Kanban Board */
+	.board { display: flex; gap: 0.75rem; overflow-x: auto; padding-bottom: 0.8rem; align-items: flex-start; }
+	.lane { flex: 1 1 15.5rem; min-width: 15.2rem; max-width: 24rem; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 0.55rem; display: flex; flex-direction: column; gap: 0.5rem; min-height: 12rem; transition: border-color 120ms ease-out; }
+	.lane.drop-over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--panel)); }
+	.lane-head { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; padding: 0.15rem 0.2rem; }
+	.lane-title { display: flex; align-items: center; gap: 0.4rem; min-width: 0; }
+	.lane-count { font: 0.72rem var(--mono); color: var(--muted); }
+	.lane-meta { display: flex; align-items: center; gap: 0.35rem; }
+	.lane-sum { font: 0.7rem var(--mono); color: var(--muted); }
+	.btn-mini { display: inline-grid; place-items: center; padding: 0.08rem 0.4rem; border: 1px solid var(--border); border-radius: 5px; background: var(--bg); color: var(--fg); font: 0.74rem var(--mono); text-decoration: none; cursor: pointer; }
+	.btn-mini.active, .btn-mini:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
+	.lane-cards { display: flex; flex-direction: column; gap: 0.45rem; }
+	.bcard { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 0.55rem 0.65rem; display: flex; flex-direction: column; gap: 0.4rem; cursor: grab; }
+	.bcard:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+	.bcard-title { font-weight: 600; color: var(--fg); display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; text-decoration: none; }
+	.bcard-title:hover { color: var(--link); }
+	.bcard-props { display: grid; gap: 0.22rem; font-size: 0.78rem; }
+	.bcard-kv { display: flex; align-items: baseline; justify-content: space-between; gap: 0.4rem; }
+	.bcard-kv .k { color: var(--muted); font: 0.68rem var(--mono); }
+	.bcard-kv .v { text-align: right; display: inline-flex; flex-wrap: wrap; gap: 0.2rem; justify-content: flex-end; }
+	.bcard-move select { width: 100%; font: 0.7rem var(--mono); color: var(--muted); background: var(--panel); border: 1px solid var(--border); border-radius: 5px; padding: 0.12rem 0.3rem; }
+
+	/* Gallery */
+	.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 0.75rem; }
+	.gcard { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); overflow: hidden; display: flex; flex-direction: column; }
+	.gcard:hover { border-color: var(--accent); }
+	.gcard-band { height: 6px; background: var(--border); }
+	.gcard-band.hue-0 { background: var(--h0); }
+	.gcard-band.hue-1 { background: var(--h1); }
+	.gcard-band.hue-2 { background: var(--h2); }
+	.gcard-band.hue-3 { background: var(--h3); }
+	.gcard-band.hue-4 { background: var(--h4); }
+	.gcard-band.hue-5 { background: var(--h5); }
+	.gcard-band.hue-6 { background: var(--h6); }
+	.gcard-band.hue-7 { background: var(--h7); }
+	.gcard-body { padding: 0.7rem 0.8rem; display: flex; flex-direction: column; gap: 0.5rem; }
+	.gcard-title { font-weight: 700; font-size: 1rem; color: var(--fg); display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; }
+	.gcard-props { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 0.65rem; font-size: 0.8rem; }
+	.gcard-props dt { color: var(--muted); font: 0.72rem var(--mono); }
+	.gcard-props dd { margin: 0; overflow-wrap: anywhere; }
+
+	/* Bulk bar */
+	.bulk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; padding: 0.55rem 0.75rem; border: 1px solid var(--accent); border-radius: 8px; background: var(--panel); margin-bottom: 0.75rem; }
+	.bulk-count { font: 700 0.78rem var(--mono); margin-right: 0.25rem; }
+	.bulk-bar select, .bulk-bar input { min-height: 30px; padding: 0.2rem 0.45rem; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--fg); }
+
+	/* Pager & mobile cards */
+	.pager { display: flex; align-items: center; gap: 0.5rem; font: 0.8rem var(--mono); color: var(--muted); margin-top: 0.8rem; }
+	.cards { display: none; list-style: none; margin: 0; padding: 0; gap: 0.6rem; }
+	.card { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); padding: 0.7rem 0.85rem; }
+	.card-head { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.45rem; }
+	.card-title { font-weight: 700; color: var(--fg); display: inline-flex; align-items: center; gap: 0.35rem; }
+	.card dl { margin: 0; display: grid; grid-template-columns: minmax(5rem, auto) 1fr; gap: 0.2rem 0.7rem; font-size: 0.84rem; }
+	.card dt { color: var(--muted); font: 0.72rem var(--mono); }
+	.card dd { margin: 0; overflow-wrap: anywhere; }
+	.group-card { padding: 0.3rem 0.2rem; font-weight: 700; }
+
+	/* Side-peek Drawer */
+	.peek-layer { position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, 0.45); display: flex; justify-content: flex-end; }
+	.peek { width: min(600px, 95vw); height: 100%; background: var(--bg); border-left: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; box-shadow: -12px 0 36px rgba(0, 0, 0, 0.35); }
+	.peek-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; padding: 1rem 1.2rem; border-bottom: 1px solid var(--border); background: var(--panel); }
+	.peek-head h2 { margin: 0.2rem 0 0; font-size: 1.25rem; }
+	.peek-body { flex: 1; overflow-y: auto; padding: 1rem 1.2rem 2rem; display: flex; flex-direction: column; gap: 1.1rem; }
+	.peek-form { display: flex; flex-direction: column; gap: 1rem; }
+	.peek-props { display: grid; gap: 0.7rem; }
+	.peek-field { display: flex; flex-direction: column; gap: 0.25rem; }
+	.peek-field > label { font: 700 0.74rem var(--mono); text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+	.peek-field > label small { font-weight: 400; text-transform: none; }
+	.peek-field input[type='text'], .peek-field input[type='number'], .peek-field input[type='date'], .peek-field input[type='url'], .peek-field input[type='email'], .peek-field select { min-height: 36px; padding: 0.35rem 0.6rem; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--fg); font: inherit; }
+	.rollup-ro { padding: 0.4rem 0.6rem; border: 1px dashed var(--border); border-radius: 7px; font: 0.86rem var(--mono); color: var(--accent); background: var(--panel); }
+	.rel-picker, .ms-picker { display: flex; flex-wrap: wrap; gap: 0.35rem; max-height: 9.5rem; overflow-y: auto; padding: 0.45rem; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); }
+	.rel-opt, .check-opt { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.85rem; padding: 0.15rem 0.35rem; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); cursor: pointer; }
+
+	.peek-note { display: flex; flex-direction: column; gap: 0.4rem; }
+	.note-tabs { display: flex; align-items: center; justify-content: space-between; font: 700 0.74rem var(--mono); text-transform: uppercase; color: var(--muted); }
+	.note-tab-btns { display: flex; gap: 0.25rem; }
+	.peek-note textarea { width: 100%; padding: 0.6rem; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--fg); font: 0.9rem/1.55 var(--mono); resize: vertical; }
+	.note-preview { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 0.75rem 0.9rem; min-height: 6rem; }
+	.note-raw { white-space: pre-wrap; margin: 0 0 0.5rem; font-size: 0.84rem; }
+	.peek-actions { display: flex; gap: 0.5rem; }
+	.peek-delete { margin-top: -0.4rem; }
+
+	.peek-ro-props { display: grid; grid-template-columns: minmax(7rem, auto) 1fr; gap: 0.45rem 1rem; margin: 0; padding: 0.8rem; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); }
+	.peek-ro-props dt { font: 700 0.74rem var(--mono); color: var(--muted); }
+	.peek-ro-props dd { margin: 0; overflow-wrap: anywhere; }
+	.peek-note-ro { border-top: 1px solid var(--border); padding-top: 0.8rem; }
+	.peek-note-ro h3, .peek-section h3, .peek-history summary { font: 700 0.76rem var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 0.45rem; }
+	.peek-section { border-top: 1px solid var(--border); padding-top: 0.75rem; }
+	.peek-bl, .rev-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.35rem; font-size: 0.86rem; }
+	.peek-bl li { display: flex; align-items: baseline; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap; }
+	.rev-list li { display: flex; gap: 0.5rem; font: 0.76rem var(--mono); flex-wrap: wrap; }
+
 	@media (max-width: 639px) {
-		.db-head { align-items: flex-start; }
-		.head-actions { margin-bottom: 0.3rem; }
-		.filter-row { grid-template-columns: minmax(0, 1fr); }
-		.filter-actions .btn { flex: 1; justify-content: center; }
 		.table-wrap { display: none; }
-		.cards { display: grid; gap: 0.55rem; list-style: none; margin: 0; padding: 0; }
-		.card { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 0.6rem 0.7rem; }
-		.card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
-		.card-title { min-width: 0; font-weight: 700; overflow-wrap: anywhere; }
-		.card-fields { display: grid; gap: 0.3rem; margin: 0.45rem 0 0; }
-		.card-field { display: grid; grid-template-columns: minmax(5rem, 34%) minmax(0, 1fr); gap: 0.4rem; }
-		.card-field dt { padding-top: 0.1rem; color: var(--muted); font: 700 0.68rem var(--mono); letter-spacing: 0.04em; text-transform: uppercase; overflow-wrap: anywhere; }
-		.card-field dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-		.card-field dd.type-number { text-align: right; }
-		.card-sort { display: flex; align-items: center; gap: 0.4rem; margin: 0 0 0.7rem; }
-		.card-sort label { color: var(--muted); font: 700 0.72rem var(--mono); letter-spacing: 0.05em; text-transform: uppercase; }
-		.card-sort select { flex: 1; min-width: 0; min-height: 34px; padding: 0.3rem 0.5rem; color: var(--fg); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
-		.card-group-head { list-style: none; margin: 0.4rem 0 0; }
-		.card-group-head a { display: flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.1rem; color: var(--muted); font: 700 0.72rem var(--mono); letter-spacing: 0.05em; text-transform: uppercase; }
-		.card-group-head a:hover { color: var(--fg); text-decoration: none; }
-		.card-group-head .group-count { margin-left: 0; }
+		.cards { display: grid; }
+		.frow { grid-template-columns: minmax(0, 1fr); }
+		.peek { width: 100vw; }
+		.peek-ro-props { grid-template-columns: minmax(0, 1fr); }
 	}
 </style>

@@ -23,7 +23,9 @@ export const POST: RequestHandler = async ({ params, request }) => {
 				sorts: body.sorts,
 				columns: body.columns,
 				group_by: body.group_by,
-				aggregates: body.aggregates
+				aggregates: body.aggregates,
+				layout: body.layout,
+				board_by: body.board_by
 			}),
 			{ status: 201 }
 		);

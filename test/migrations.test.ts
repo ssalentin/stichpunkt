@@ -104,17 +104,38 @@ describe('schema migrations', () => {
 		const lines: string[] = [];
 
 		const first = runMigrations(new DatabaseSync(file), file, { backup: false, logger: (line) => lines.push(line) });
-		expect(first).toMatchObject({ from: 0, to: 3, backupFile: null });
-		expect(first.applied.map((m) => m.version)).toEqual([1, 2, 3]);
+		expect(first).toMatchObject({ from: 0, to: 4, backupFile: null });
+		expect(first.applied.map((m) => m.version)).toEqual([1, 2, 3, 4]);
 		expect(lines).toContain('applied v1 baseline');
 		expect(lines).toContain('applied v2 view-grouping');
 		expect(lines).toContain('applied v3 revision-batch');
-		expect(schemaVersion(new DatabaseSync(file))).toBe(3);
+		expect(lines).toContain('applied v4 collections-structure');
+		expect(schemaVersion(new DatabaseSync(file))).toBe(4);
 
 		const second = runMigrations(new DatabaseSync(file), file, { logger: (line) => lines.push(line) });
-		expect(second).toMatchObject({ from: 3, to: 3, applied: [], pending: [] });
-		expect(schemaVersion(new DatabaseSync(file))).toBe(3);
+		expect(second).toMatchObject({ from: 4, to: 4, applied: [], pending: [] });
+		expect(schemaVersion(new DatabaseSync(file))).toBe(4);
 		expect(backups(file)).toHaveLength(0);
+	});
+
+	it('v4 adds row_content, property.config, view layout columns and revision indexes', () => {
+		const file = path.join(workspace(), 'collections.sqlite');
+		const store = CollectionStore.open(file);
+		store.close();
+
+		const db = new DatabaseSync(file);
+		const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name);
+		expect(tables).toContain('row_content');
+
+		const propCols = (db.prepare("SELECT name FROM pragma_table_info('property')").all() as { name: string }[]).map((c) => c.name);
+		expect(propCols).toContain('config');
+
+		const viewCols = (db.prepare("SELECT name FROM pragma_table_info('view')").all() as { name: string }[]).map((c) => c.name);
+		expect(viewCols).toEqual(expect.arrayContaining(['layout', 'board_by']));
+
+		const indexes = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]).map((r) => r.name);
+		expect(indexes).toEqual(expect.arrayContaining(['revision_undo', 'revision_row']));
+		db.close();
 	});
 
 	it('v3 adds the batch columns and the batch index to revision', () => {
@@ -148,35 +169,35 @@ describe('schema migrations', () => {
 		reopened.close();
 
 		const db = new DatabaseSync(file);
-		expect(schemaVersion(db)).toBe(3);
+		expect(schemaVersion(db)).toBe(4);
 		db.close();
 	});
 
 
-	it('applies v2 and v3 to a v1 database and keeps the existing view', () => {
+	it('applies v2..v4 to a v1 database and keeps the existing view', () => {
 		const file = path.join(workspace(), 'collections.sqlite');
 		v1Database(file);
 		expect(schemaVersion(new DatabaseSync(file))).toBe(1);
 
 		const store = CollectionStore.open(file);
 		expect(store.list()).toMatchObject([{ id: 'c1', name: 'Bücher', row_count: 1, view_count: 1 }]);
-		expect(store.views('c1')).toMatchObject([{ id: 'v1', name: 'Alle', group_by: null, aggregates: {} }]);
+		expect(store.views('c1')).toMatchObject([{ id: 'v1', name: 'Alle', group_by: null, aggregates: {}, layout: 'table', board_by: null }]);
 		expect(store.query('c1').rows[0].values).toEqual({ Titel: 'Die Welt' });
 		store.close();
 
-		expect(schemaVersion(new DatabaseSync(file))).toBe(3);
+		expect(schemaVersion(new DatabaseSync(file))).toBe(4);
 		const db = new DatabaseSync(file);
 		const columns = (db.prepare('PRAGMA table_info("view")').all() as { name: string }[]).map((c) => c.name);
-		expect(columns).toEqual(expect.arrayContaining(['group_by', 'aggregates']));
+		expect(columns).toEqual(expect.arrayContaining(['group_by', 'aggregates', 'layout', 'board_by']));
 		const revColumns = (db.prepare('PRAGMA table_info(revision)').all() as { name: string }[]).map((c) => c.name);
 		expect(revColumns).toEqual(expect.arrayContaining(['batch_id', 'undo_of']));
 		db.close();
 
-		// a second open at v3 applies nothing and changes nothing
+		// a second open at v4 applies nothing and changes nothing
 		const again = CollectionStore.open(file);
-		expect(again.views('c1')).toMatchObject([{ id: 'v1', group_by: null, aggregates: {} }]);
+		expect(again.views('c1')).toMatchObject([{ id: 'v1', group_by: null, aggregates: {}, layout: 'table', board_by: null }]);
 		again.close();
-		expect(schemaVersion(new DatabaseSync(file))).toBe(3);
+		expect(schemaVersion(new DatabaseSync(file))).toBe(4);
 		expect(backups(file)).toHaveLength(1);
 	});
 	it('adopts a pre-migration database without touching its rows and backs it up first', () => {
@@ -189,7 +210,7 @@ describe('schema migrations', () => {
 		expect(store.query('c1').rows[0].values).toEqual({ Titel: 'Die Welt' });
 		store.close();
 
-		expect(schemaVersion(new DatabaseSync(file))).toBe(3);
+		expect(schemaVersion(new DatabaseSync(file))).toBe(4);
 		const copies = backups(file);
 		expect(copies).toHaveLength(1);
 
@@ -206,10 +227,11 @@ describe('schema migrations', () => {
 		const result = runMigrations(new DatabaseSync(file), file, { dryRun: true, logger: (line) => lines.push(line) });
 
 		expect(result).toMatchObject({ from: 0, to: 0, applied: [], backupFile: null });
-		expect(result.pending.map((m) => m.version)).toEqual([1, 2, 3]);
+		expect(result.pending.map((m) => m.version)).toEqual([1, 2, 3, 4]);
 		expect(lines.join('\n')).toMatch(/pending v1 baseline \(dry run, nothing written\)/);
 		expect(lines.join('\n')).toMatch(/pending v2 view-grouping \(dry run, nothing written\)/);
 		expect(lines.join('\n')).toMatch(/pending v3 revision-batch \(dry run, nothing written\)/);
+		expect(lines.join('\n')).toMatch(/pending v4 collections-structure \(dry run, nothing written\)/);
 		expect(schemaVersion(new DatabaseSync(file))).toBe(0);
 		expect(backups(file)).toHaveLength(0);
 	});
@@ -223,15 +245,15 @@ describe('schema migrations', () => {
 		const broken: Migration[] = [
 			...MIGRATIONS,
 			{
-				version: 4,
+				version: 5,
 				name: 'half-written',
 				sql: 'CREATE TABLE scratch (id TEXT); INSERT INTO missing_table (id) VALUES (1);'
 			},
-			{ version: 5, name: 'never-reached', sql: 'CREATE TABLE later (id TEXT);' }
+			{ version: 6, name: 'never-reached', sql: 'CREATE TABLE later (id TEXT);' }
 		];
 
-		expect(() => runMigrations(new DatabaseSync(file), file, { migrations: broken })).toThrowError(/Migration v4 \(half-written\) failed/);
-		expect(schemaVersion(new DatabaseSync(file))).toBe(3);
+		expect(() => runMigrations(new DatabaseSync(file), file, { migrations: broken })).toThrowError(/Migration v5 \(half-written\) failed/);
+		expect(schemaVersion(new DatabaseSync(file))).toBe(4);
 
 		const db = new DatabaseSync(file);
 		const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name);
@@ -253,14 +275,14 @@ describe('schema migrations', () => {
 		legacyDatabase(file);
 		runMigrations(new DatabaseSync(file), file);
 
-		const next: Migration[] = [...MIGRATIONS, { version: 4, name: 'add-index', sql: 'CREATE INDEX cell_value ON cell(value);' }];
+		const next: Migration[] = [...MIGRATIONS, { version: 5, name: 'add-index', sql: 'CREATE INDEX cell_value ON cell(value);' }];
 		const lines: string[] = [];
 		const result = runMigrations(new DatabaseSync(file), file, { migrations: next, logger: (line) => lines.push(line) });
 
-		expect(result).toMatchObject({ from: 3, to: 4 });
+		expect(result).toMatchObject({ from: 4, to: 5 });
 		expect(result.applied.map((m) => m.name)).toEqual(['add-index']);
-		expect(lines).toContain('applied v4 add-index');
-		expect(schemaVersion(new DatabaseSync(file))).toBe(4);
+		expect(lines).toContain('applied v5 add-index');
+		expect(schemaVersion(new DatabaseSync(file))).toBe(5);
 
 		const again = runMigrations(new DatabaseSync(file), file, { migrations: next, logger: (line) => lines.push(line) });
 		expect(again.applied).toEqual([]);
