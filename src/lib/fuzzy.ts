@@ -56,3 +56,35 @@ export function rank(items: Titled[], q: string, recent: string[], limit = 30): 
 		.slice(0, limit)
 		.map((x) => x.it);
 }
+
+/** Splits `text` into plain / matched segments for safe fuzzy highlight rendering (never HTML injection). */
+export function highlightSegments(text: string, q: string): { text: string; hit: boolean }[] {
+	const needle = q.trim().toLowerCase();
+	if (!needle) return [{ text, hit: false }];
+	const lower = text.toLowerCase();
+	const sub = lower.indexOf(needle);
+	if (sub >= 0) {
+		const out: { text: string; hit: boolean }[] = [];
+		if (sub > 0) out.push({ text: text.slice(0, sub), hit: false });
+		out.push({ text: text.slice(sub, sub + needle.length), hit: true });
+		if (sub + needle.length < text.length) out.push({ text: text.slice(sub + needle.length), hit: false });
+		return out;
+	}
+	const hits: number[] = [];
+	let pos = 0;
+	for (const ch of needle) {
+		const at = lower.indexOf(ch, pos);
+		if (at < 0) return [{ text, hit: false }];
+		hits.push(at);
+		pos = at + 1;
+	}
+	const hitSet = new Set(hits);
+	const merged: { text: string; hit: boolean }[] = [];
+	for (let i = 0; i < text.length; i++) {
+		const hit = hitSet.has(i);
+		const last = merged.at(-1);
+		if (last && last.hit === hit) last.text += text[i];
+		else merged.push({ text: text[i], hit });
+	}
+	return merged;
+}

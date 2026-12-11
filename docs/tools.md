@@ -12,17 +12,20 @@ Agent-facing MCP tools and the matching REST routes. Page paths never carry `.md
 | `history` | `GET /api/v1/history/<path>` | revision list |
 | `diff` | `GET /api/v1/diff/<path>` | unified diff against a revision |
 | `list_collections` | `GET /api/v1/databases` | collections with properties and counts |
+| `create_collection` | `POST /api/v1/databases` | create a database with typed properties (including `relation` & `rollup`) |
 | `get_collection` | `GET /api/v1/databases/<id>` | one collection, properties and views |
+| `add_collection_property` | `POST /api/v1/databases/<id>/properties` | append a new typed property (`select`, `relation`, `rollup`, …) |
 | `query_collection_rows` | `POST /api/v1/databases/<id>/query` | filter, sort, group and page through rows; `group_by` and `aggregates` add `groups`/`aggregates` to the result |
-| `create_collection_row` | `POST /api/v1/databases/<id>/rows` | create a row |
-| `update_collection_row` | `PATCH /api/v1/databases/<id>/rows/<rowId>` | update a row, `base_updated_at` conflict |
+| `get_collection_row` | `GET /api/v1/databases/<id>/rows/<rowId>` | fetch one row, resolved relations and its Markdown `content` |
+| `create_collection_row` | `POST /api/v1/databases/<id>/rows` | create a row (with optional Markdown `content`) |
+| `update_collection_row` | `PATCH /api/v1/databases/<id>/rows/<rowId>` | update cells and/or `content`, `base_updated_at` conflict |
 | `delete_collection_row` | `DELETE /api/v1/databases/<id>/rows/<rowId>` | delete a row |
-| `save_collection_view` | `POST /api/v1/databases/<id>/views` | create a saved view with filters, sorts, columns, grouping and aggregates |
+| `save_collection_view` | `POST /api/v1/databases/<id>/views` | create a saved view with filters, sorts, columns, grouping, aggregates, `layout` (`table`/`board`/`gallery`) and `board_by` |
 | `bulk_update_collection_rows` | `POST /api/v1/databases/<id>/rows/bulk` | set properties across up to 500 rows as one undoable batch, `dry_run` |
 | `undo_collection_batch` | `POST /api/v1/databases/<id>/rows/bulk/<batchId>/undo` | reverse a batch as a new batch, `dry_run` |
-| `collection_history` | – (REST has no collection history) | row revisions, newest first; `batch_id` selects one batch's rows |
+| `collection_history` | `GET /api/v1/databases/<id>/history` | row revisions, newest first; `batch_id` selects one batch's rows |
 
-Collections are SQLite tables ("databases" in REST and the UI). The ten collection tools call the same service layer as `/api/v1/databases`, so validation and the `409` conflict behaviour (with `current`) are identical; model, filter operators, the grouping rules and the batch/undo semantics: [`collections.md`](collections.md).
+Collections are SQLite tables ("databases" in REST and the UI). All 13 collection tools call the same service layer as `/api/v1/databases`, so validation and the `409` conflict behaviour (with `current`) are identical; model, filter operators, relations/rollups, grouping rules and batch/undo semantics: [`collections.md`](collections.md).
 
 Writes (`write_page`, `write_pages`, `append_to_page`, `delete_page`, `move_page`) keep the previous content under `.history/<path>/<timestamp>-<hash>.md`. Direct file edits are **not** versioned: only the MCP and REST write paths call the revision store.
 

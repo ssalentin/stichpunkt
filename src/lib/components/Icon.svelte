@@ -13,7 +13,15 @@
 		| 'menu'
 		| 'home'
 		| 'more'
-		| 'close';
+		| 'close'
+		| 'graph'
+		| 'health'
+		| 'history'
+		| 'command'
+		| 'hash'
+		| 'database'
+		| 'focus'
+		| 'keyboard';
 	let { name, size = 16 }: { name: Name; size?: number } = $props();
 </script>
 
@@ -46,5 +54,21 @@
 		<circle cx="5" cy="12" r="1.6" fill="currentColor" /><circle cx="12" cy="12" r="1.6" fill="currentColor" /><circle cx="19" cy="12" r="1.6" fill="currentColor" />
 	{:else if name === 'close'}
 		<path d="M6 6l12 12M18 6L6 18" />
+	{:else if name === 'graph'}
+		<circle cx="6" cy="6" r="2.5" /><circle cx="18" cy="6" r="2.5" /><circle cx="12" cy="18" r="2.5" /><path d="M8.1 7.2 10.6 15.8M15.9 7.2 13.4 15.8M8.5 6h7" />
+	{:else if name === 'health'}
+		<path d="M3 12h4l3-7 4 14 3-7h4" />
+	{:else if name === 'history'}
+		<path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /><path d="M12 7v5l3 2" />
+	{:else if name === 'command'}
+		<path d="m7 9 3 3-3 3M13 15h4" /><rect x="3" y="4" width="18" height="16" rx="2" />
+	{:else if name === 'hash'}
+		<path d="M5 9h14M5 15h14M10 4 8 20M16 4l-2 16" />
+	{:else if name === 'database'}
+		<ellipse cx="12" cy="6" rx="7" ry="2.5" /><path d="M5 6v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6" /><path d="M5 12v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-6" />
+	{:else if name === 'focus'}
+		<path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3" />
+	{:else if name === 'keyboard'}
+		<rect x="2" y="5" width="20" height="14" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
 	{/if}
 </svg>

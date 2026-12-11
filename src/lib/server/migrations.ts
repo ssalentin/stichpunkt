@@ -144,6 +144,22 @@ ALTER TABLE revision ADD COLUMN batch_id TEXT;
 ALTER TABLE revision ADD COLUMN undo_of TEXT;
 CREATE INDEX IF NOT EXISTS revision_batch ON revision(collection_id, batch_id);
 `
+	},
+	{
+		version: 4,
+		name: 'collections-structure',
+		sql: `
+CREATE TABLE IF NOT EXISTS row_content (
+	row_id TEXT PRIMARY KEY REFERENCES "row"(id) ON DELETE CASCADE,
+	content TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+ALTER TABLE property ADD COLUMN config TEXT;
+ALTER TABLE "view" ADD COLUMN layout TEXT NOT NULL DEFAULT 'table';
+ALTER TABLE "view" ADD COLUMN board_by TEXT;
+CREATE INDEX IF NOT EXISTS revision_undo ON revision(collection_id, undo_of);
+CREATE INDEX IF NOT EXISTS revision_row ON revision(collection_id, row_id, id);
+`
 	}
 ];
 

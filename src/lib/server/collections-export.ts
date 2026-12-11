@@ -1,16 +1,14 @@
-import type { CollectionStore, Property, RowRecord } from './collections';
+import type { CollectionStore, CollectionView, Property, PropertyConfig, RowRecord } from './collections';
 
 /**
  * Portable export of one collection as JSON or CSV.
  *
  * The database is canonical, so there has to be a way out that does not depend on the service
- * running: JSON keeps the property types and row ids, CSV is the shape a spreadsheet or the
+ * running: JSON keeps the property types, configs, views, row ids and Markdown content, CSV is the shape a spreadsheet or the
  * Markdown-table import expects. Both are read-only snapshots; export never writes to the store.
  */
 
 export const EXPORT_VERSION = 1;
-
-const PAGE_SIZE = 500;
 
 export interface CollectionExport {
 	format: 'stichpunkt-collection';
@@ -20,23 +18,20 @@ export interface CollectionExport {
 		id: string;
 		name: string;
 		icon: string | null;
-		properties: Array<{ name: string; type: string; options: string[] | null }>;
+		properties: Array<{ name: string; type: string; options: string[] | null; config?: PropertyConfig | null }>;
 	};
-	rows: Array<{ id: string; created_at: string; updated_at: string; values: Record<string, unknown> }>;
+	views?: CollectionView[];
+	rows: Array<{ id: string; created_at: string; updated_at: string; values: Record<string, unknown>; content?: string }>;
 }
 
-/** Reads every row of a collection, paging past the query API's per-request limit. */
+/** Reads every row of a collection, bypassing the query API's 500-row limit. */
 export function readAllRows(store: CollectionStore, collectionId: string): RowRecord[] {
-	const rows: RowRecord[] = [];
-	for (let offset = 0; ; offset += PAGE_SIZE) {
-		const page = store.query(collectionId, { limit: PAGE_SIZE, offset });
-		rows.push(...page.rows);
-		if (page.rows.length < PAGE_SIZE || rows.length >= page.total) return rows;
-	}
+	return store.allRows(collectionId, { includeContent: true }).rows;
 }
 
 export function exportCollection(store: CollectionStore, collectionId: string, now = new Date()): CollectionExport {
 	const collection = store.get(collectionId);
+	const views = store.views(collectionId);
 	return {
 		format: 'stichpunkt-collection',
 		version: EXPORT_VERSION,
@@ -45,13 +40,20 @@ export function exportCollection(store: CollectionStore, collectionId: string, n
 			id: collection.id,
 			name: collection.name,
 			icon: collection.icon,
-			properties: collection.properties.map((p) => ({ name: p.name, type: p.type, options: p.options }))
+			properties: collection.properties.map((p) => ({
+				name: p.name,
+				type: p.type,
+				options: p.options,
+				...(p.config ? { config: p.config } : {})
+			}))
 		},
+		...(views.length ? { views } : {}),
 		rows: readAllRows(store, collectionId).map((row) => ({
 			id: row.id,
 			created_at: row.created_at,
 			updated_at: row.updated_at,
-			values: row.values
+			values: row.values,
+			...(row.content && row.content.trim() ? { content: row.content } : {})
 		}))
 	};
 }
@@ -66,7 +68,16 @@ function csvCell(value: unknown): string {
 
 export function toCsv(properties: Property[], rows: RowRecord[]): string {
 	const header = properties.map((p) => csvCell(p.name)).join(',');
-	const lines = rows.map((row) => properties.map((p) => csvCell(row.values[p.name])).join(','));
+	const lines = rows.map((row) =>
+		properties
+			.map((p) => {
+				if (p.type === 'relation' && row.resolved_relations?.[p.name]) {
+					return csvCell(row.resolved_relations[p.name].map((r) => r.title));
+				}
+				return csvCell(row.values[p.name]);
+			})
+			.join(',')
+	);
 	return [header, ...lines].join('\r\n') + '\r\n';
 }
 

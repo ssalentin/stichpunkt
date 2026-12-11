@@ -184,7 +184,16 @@ function recentFrom(m: RegExpExecArray, inner: string): Widget {
 	return { kind: 'recent', tag, limit: Math.min(Math.max(limit, 1), 1000) };
 }
 
-const escapeHtml = (s: string) => MarkdownIt().utils.escapeHtml(s);
+const HTML_ESCAPE_TEST_RE = /[&<>"]/;
+const HTML_ESCAPE_REPLACE_RE = /[&<>"]/g;
+const HTML_REPLACEMENTS: Record<string, string> = {
+	'&': '&amp;',
+	'<': '&lt;',
+	'>': '&gt;',
+	'"': '&quot;'
+};
+const escapeHtml = (s: string): string =>
+	HTML_ESCAPE_TEST_RE.test(s) ? s.replace(HTML_ESCAPE_REPLACE_RE, (ch) => HTML_REPLACEMENTS[ch]) : s;
 
 function wikilinkRule(state: any, silent: boolean): boolean {
 	const src: string = state.src;
@@ -658,7 +667,7 @@ export function createMarkdown() {
 		} else {
 			inner = escapeHtml(code);
 		}
-		return `<pre><code${cls}>${inner}</code></pre>\n`;
+		return `<pre><code${cls}${lang ? ` data-lang="${escapeHtml(lang)}"` : ''}>${inner}</code></pre>\n`;
 	};
 
 	// a `pages` block: collect the body and drop a placeholder the service fills from the index
@@ -895,6 +904,19 @@ export function sectionOf(body: string, heading: string): string | null {
 		return body.split('\n').slice(t.map[1], next?.map?.[0]).join('\n');
 	}
 	return null;
+}
+
+export function wordCount(text: string): number {
+	const trimmed = text.trim();
+	if (!trimmed) return 0;
+	let count = 0;
+	for (const _ of trimmed.matchAll(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)) count++;
+	return count;
+}
+
+export function readingTimeMinutes(words: number): number {
+	if (words <= 0) return 0;
+	return Math.max(1, Math.ceil(words / 200));
 }
 
 export { escapeHtml };

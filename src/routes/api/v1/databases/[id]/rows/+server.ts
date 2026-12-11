@@ -26,12 +26,13 @@ export const GET: RequestHandler = async ({ params, url }) => {
 	}
 };
 
-/** Create a row. Body: { values: {...}, actor? } */
+/** Create a row. Body: { values: {...}, content?, actor? } */
 export const POST: RequestHandler = async ({ params, request }) => {
 	try {
-		const body = await readJson(request, 256 * 1024);
+		const body = await readJson(request, 1024 * 1024 + 64 * 1024);
 		const actor = typeof body.actor === 'string' ? body.actor : (agentOf(request) ?? 'api');
-		return json(getCollections().createRow(params.id, body.values, actor), { status: 201 });
+		const content = Object.prototype.hasOwnProperty.call(body, 'content') ? (body.content as never) : undefined;
+		return json(getCollections().createRow(params.id, body.values, actor, content), { status: 201 });
 	} catch (e) {
 		return fail(e);
 	}

@@ -91,7 +91,7 @@ describe('database block', () => {
 	it('shows an error instead of an empty spot when the collection is missing', () => {
 		const { store } = setup();
 		const html = renderDatabaseBlock(store, 'Gibt es nicht');
-		expect(html).toContain('nicht gefunden');
+		expect(html).toContain('not found');
 		expect(html).toContain('Gibt es nicht');
 	});
 });

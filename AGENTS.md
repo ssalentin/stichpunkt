@@ -12,3 +12,8 @@ A feature is finished only with visual evidence. Every PR that completes a featu
 - Embed the screenshots in the PR description, and reference them from `docs/` when the feature is documented there.
 
 A PR without visual evidence for the feature it ships is not merge-ready.
+
+## Releases and PR merging
+
+- When a PR passes all required checks with no conflicts or unresolved review comments, merge it automatically into `main` (standard merge commit) rather than leaving it open.
+- Whenever a merged PR bumps `package.json`'s `version`, publish a matching GitHub Release tagged `v<version>` targeting `main` (title `v<version> - <short summary>` with concise bulleted release notes).

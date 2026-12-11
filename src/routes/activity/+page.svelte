@@ -81,6 +81,9 @@
 								<span class="actor" title="actor: {entry.actor}">{entry.actorName}</span>
 								<span class="verb">{verb(entry.action)}</span>
 								<a class="target" href={entry.href}>{entry.target}</a>
+								{#if entry.kind === 'page' && entry.href.startsWith('/')}
+									<a class="diff-link" href="/history{entry.href}" title="View revision history and diff">Diff</a>
+								{/if}
 								{#if entry.detail}<span class="detail">— {entry.detail}</span>{/if}
 							</span>
 							<span class="badge src-{entry.actorSource}" title={sources[entry.actorSource].title}>{sources[entry.actorSource].label}</span>
@@ -120,6 +123,8 @@
 	.actor { font-weight: 700; }
 	.verb { color: var(--muted); }
 	.target { font-family: var(--mono); font-size: 0.9em; text-decoration-line: underline; text-underline-offset: 0.15em; }
+	.diff-link { margin-left: 0.35rem; font: 0.7rem var(--mono); padding: 0 0.38rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); text-decoration: none; }
+	.diff-link:hover { border-color: var(--accent); color: var(--accent); }
 	.detail { color: var(--muted); font-size: 0.9em; }
 	.badge { white-space: nowrap; border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; font: 0.68rem var(--mono); color: var(--muted); }
 	.badge.src-token { border-color: var(--hl-string); color: var(--hl-string); }

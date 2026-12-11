@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import { allViewLabel, checkPage, folderOwner, layerBlockOf, layerLabels as labelsForLayers, layerOfPage, LAYERS, MANIFEST_PAGE, manifestInstructions, parseDateValue, parseManifest, rulesForPage, sameActor, type Layer, type ManifestIssue, type ManifestRules, type PageWarning } from './agent-manifest';
 import { loadConfig, type MdwikiConfig } from './config';
 import { MdwikiError } from './errors';
-import { escapeHtml, parseFrontmatter, slugify, renderBody, sectionOf, type EmbedRef, type ExprSource, type PagesBlock, type Rendered, type Widget } from './markdown';
+import { escapeHtml, parseFrontmatter, readingTimeMinutes, slugify, renderBody, sectionOf, wordCount, type EmbedRef, type ExprSource, type PagesBlock, type Rendered, type Widget } from './markdown';
 import { renderWidget } from './widgets';
 import { parsePagesBlock, parsePagesQuery, renderPagesError, renderPagesResult, runPagesQuery, PagesQueryError } from './pages-query';
 import { plainCellText, renderDatabaseBlock, renderDatabaseError } from './database-block';
-import { getCollections, whenCollectionsOpen } from './collection-service';
+import { collectionsIfOpen, getCollections, whenCollectionsOpen } from './collection-service';
 import { CollectionError, collectionsFile, type CollectionStore } from './collections';
 import type { SearchRowInput } from './search';
 import { evaluateNode, parseExpr, QueryBudget, MAX_EXPRS_PER_PAGE, ExprRuntimeError, ExprParseError, type EvalContext } from './expr';
@@ -16,7 +16,7 @@ import { isImageTarget, lineAt, PathResolver, rewriteLinksForMove, scanLinks } f
 import { assertAllowedExtension, fileToPage, normalizeRel, pageToFile } from './paths';
 import { SpaceIndex, type PageRec } from './space';
 import { hashOf, Store, type FileInfo } from './store';
-import { listActivity, listRevisions, moveHistory, readRevision, recordRevision as writeRevision, type ActorSource, type Revision, type RevisionTool } from './history';
+import { historyRel, listActivity, listRevisions, moveHistory, readRevision, recordRevision as writeRevision, type ActorSource, type Revision, type RevisionTool } from './history';
 import { changeStats, unifiedDiff } from './diff';
 
 export interface PageView {
@@ -29,9 +29,32 @@ export interface PageView {
 	tags: string[];
 	hash: string;
 	mtimeMs: number;
+	wordCount: number;
+	readingTimeMin: number;
+	historyCount: number;
 	usedClient: string[];
 	backlinks: { path: string; title: string; count: number }[];
+	outlinks: { path: string; title: string }[];
 	tagLists: { tag: string; pages: { path: string; title: string }[] }[];
+}
+
+export interface PagePreview {
+	path: string;
+	title: string;
+	folder: string;
+	layer: Layer;
+	tags: string[];
+	wordCount: number;
+	readingTimeMin: number;
+	mtime: string;
+	excerpt: string;
+	backlinksCount: number;
+}
+
+export interface GraphData {
+	nodes: { id: string; title: string; folder: string; layer: Layer; tags: string[]; degree: number; backlinks: number; words: number }[];
+	edges: { source: string; target: string }[];
+	folders: string[];
 }
 
 export interface TreeNode {
@@ -50,8 +73,11 @@ interface CacheEntry {
 	setVersion: number;
 	/** index generation for pages with widgets/expressions (their output depends on other pages), else 0 */
 	version: number;
+	/** collections version when the page embeds database blocks, else 0 */
+	collectionsVersion: number;
 	/** day key when the page uses `today()`, else '' */
 	day: string;
+	wordCount: number;
 	rendered: Rendered;
 }
 
@@ -84,6 +110,16 @@ export class Mdwiki {
 	private rowsWaiter: (() => void) | null = null;
 	private rowsDirty = new Set<string>();
 	private rowsTimer: NodeJS.Timeout | null = null;
+	private cachedTree: { key: string; value: TreeNode[] } | null = null;
+	private cachedRecent: { key: string; byLimit: Map<number, ReturnType<typeof summary>[]> } | null = null;
+	private cachedTags: { version: number; value: { name: string; count: number }[] } | null = null;
+	private cachedTitles: { key: string; value: { path: string; title: string; layer: Layer; mtimeMs: number }[] } | null = null;
+	private cachedManifestStatus: {
+		mtimeMs: number;
+		size: number;
+		active: boolean;
+		status: { exists: boolean; valid: boolean; active: boolean; issues: number };
+	} | null = null;
 
 	constructor(readonly config: MdwikiConfig = loadConfig()) {
 		this.store = new Store(config.spaceDir, {
@@ -170,12 +206,13 @@ export class Mdwiki {
 
 	// ---- queries -------------------------------------------------------------------------
 
-	search(query: string, limit = 30, includeWorking = false) {
+	search(query: string, limit = 30, includeWorking = false, sort: 'relevance' | 'recent' = 'relevance') {
 		const layersConfigured = this.hasLayerConfig();
 		return this.index.search(String(query ?? ''), clamp(limit, 1, 200), {
 			includeWorking,
 			layerOf: (path) => this.layerOf(path),
-			legacyMetaDamping: !layersConfigured
+			legacyMetaDamping: !layersConfigured,
+			sort
 		});
 	}
 
@@ -216,7 +253,10 @@ export class Mdwiki {
 	}
 
 	listTags() {
-		return this.index.tags();
+		if (this.cachedTags?.version === this.index.version) return this.cachedTags.value;
+		const value = this.index.tags();
+		this.cachedTags = { version: this.index.version, value };
+		return value;
 	}
 
 	pagesByTag(tag: string) {
@@ -291,6 +331,7 @@ export class Mdwiki {
 		if (!file) {
 			this.manifest = null;
 			this.manifestInvalid = null;
+			this.cachedManifestStatus = null;
 			return;
 		}
 		const hash = hashOf(file.data);
@@ -299,6 +340,7 @@ export class Mdwiki {
 	}
 
 	private adoptManifest(raw: string, hash: string): void {
+		this.cachedManifestStatus = null;
 		const res = parseManifest(raw);
 		if (res.ok) {
 			this.manifest = { ...res.value, hash };
@@ -408,13 +450,33 @@ export class Mdwiki {
 		return { ok: issues.length === 0, issues };
 	}
 
-	/** State for the fixed sidebar entry; reads the file so it cannot lag behind an external edit. */
+	/** State for the fixed sidebar entry; uses a cheap stat check before reading or parsing YAML. */
 	async manifestStatus() {
+		const st = await this.store.stat(pageToFile(MANIFEST_PAGE));
+		if (!st) {
+			this.cachedManifestStatus = null;
+			return { exists: false, valid: true, active: false, issues: 0 };
+		}
+		const active = !!this.manifest;
+		if (
+			this.cachedManifestStatus &&
+			this.cachedManifestStatus.mtimeMs === st.mtimeMs &&
+			this.cachedManifestStatus.size === st.size &&
+			this.cachedManifestStatus.active === active
+		) {
+			return this.cachedManifestStatus.status;
+		}
 		const file = await this.store.read(pageToFile(MANIFEST_PAGE));
-		if (!file) return { exists: false, valid: true, active: false, issues: 0 };
+		if (!file) {
+			this.cachedManifestStatus = null;
+			return { exists: false, valid: true, active: false, issues: 0 };
+		}
 		const parsed = parseManifest(file.data.toString('utf8'));
-		if (parsed.ok) return { exists: true, valid: true, active: true, issues: 0 };
-		return { exists: true, valid: false, active: !!this.manifest, issues: parsed.issues.length };
+		const status = parsed.ok
+			? { exists: true, valid: true, active: true, issues: 0 }
+			: { exists: true, valid: false, active, issues: parsed.issues.length };
+		this.cachedManifestStatus = { mtimeMs: st.mtimeMs, size: st.size, active, status };
+		return status;
 	}
 
 	/**
@@ -986,12 +1048,19 @@ export class Mdwiki {
 		if (!rec) return null;
 		let entry = this.htmlCache.get(name);
 		const day = todayKey();
-		const dynamic = (e: CacheEntry) => e.rendered.widgets.length > 0 || e.rendered.pagesBlocks.length > 0 || e.rendered.databaseBlocks.length > 0 || e.rendered.exprs.length > 0 || e.rendered.embeds.length > 0;
+		const colVersion = collectionsIfOpen()?.version ?? 0;
+		const isDynamic = (e: CacheEntry) =>
+			e.rendered.widgets.length > 0 ||
+			e.rendered.pagesBlocks.length > 0 ||
+			e.rendered.databaseBlocks.length > 0 ||
+			e.rendered.exprs.length > 0 ||
+			e.rendered.embeds.length > 0;
 		if (
 			!entry ||
 			entry.hash !== rec.hash ||
 			entry.setVersion !== this.index.setVersion ||
-			(dynamic(entry) && entry.version !== this.index.version) ||
+			(isDynamic(entry) && entry.version !== this.index.version) ||
+			(entry.rendered.databaseBlocks.length > 0 && entry.collectionsVersion !== colVersion) ||
 			(entry.day !== '' && entry.day !== day)
 		) {
 			const file = await this.store.read(pageToFile(name));
@@ -1014,16 +1083,28 @@ export class Mdwiki {
 			const embedded = await this.fillEmbeds(withExprs, rendered.embeds, name, { depth: 0, stack: [name], docId: '', shared: { count: 0, usedClient: new Set() } });
 			const html = embedded.html;
 			const done = { ...rendered, html, usedClient: [...new Set([...rendered.usedClient, ...embedded.usedClient])] };
-			const dynamic = rendered.widgets.length > 0 || rendered.pagesBlocks.length > 0 || rendered.databaseBlocks.length > 0 || rendered.exprs.length > 0 || rendered.embeds.length > 0;
+			const dynamic =
+				rendered.widgets.length > 0 ||
+				rendered.pagesBlocks.length > 0 ||
+				rendered.databaseBlocks.length > 0 ||
+				rendered.exprs.length > 0 ||
+				rendered.embeds.length > 0;
 			entry = {
 				hash: hashOf(file.data),
 				setVersion: this.index.setVersion,
 				version: dynamic ? this.index.version : 0,
+				collectionsVersion: rendered.databaseBlocks.length > 0 ? colVersion : 0,
 				day: rendered.exprs.some((x) => x.usesToday) ? day : '',
+				wordCount: wordCount(rec.text),
 				rendered: done
 			};
+			this.htmlCache.delete(name);
 			this.htmlCache.set(name, entry);
 			if (this.htmlCache.size > 500) this.htmlCache.delete(this.htmlCache.keys().next().value!);
+		} else {
+			// promote on hit for true LRU eviction
+			this.htmlCache.delete(name);
+			this.htmlCache.set(name, entry);
 		}
 		// a kb.recent widget already lists the tagged pages: do not append the automatic list as well
 		const hasRecent = entry.rendered.widgets.some((w) => w.kind === 'recent');
@@ -1034,6 +1115,19 @@ export class Mdwiki {
 				.filter((p) => p.path !== name)
 				.map((p) => ({ path: p.path, title: p.title }))
 		}));
+		const revFiles = await this.store.list(historyRel(name));
+		const historyCount = revFiles.filter((f) => f.endsWith('.md')).length;
+		const seenOut = new Set<string>();
+		const outlinks: { path: string; title: string }[] = [];
+		for (const link of rec.links) {
+			if (!link.target) continue;
+			const targetPath = this.index.resolve(link.target, name);
+			if (!targetPath || targetPath === name || seenOut.has(targetPath)) continue;
+			const targetRec = this.index.get(targetPath);
+			if (!targetRec || targetRec.hidden) continue;
+			seenOut.add(targetPath);
+			outlinks.push({ path: targetPath, title: targetRec.title });
+		}
 		return {
 			path: name,
 			title: rec.title,
@@ -1044,10 +1138,87 @@ export class Mdwiki {
 			tags: rec.tags,
 			hash: entry.hash,
 			mtimeMs: rec.mtimeMs,
+			wordCount: entry.wordCount,
+			readingTimeMin: readingTimeMinutes(entry.wordCount),
+			historyCount,
 			usedClient: entry.rendered.usedClient,
 			backlinks: this.index.backlinks(name),
+			outlinks,
 			tagLists
 		};
+	}
+
+	pagePreview(page: string): PagePreview | null {
+		const name = this.pageName(page);
+		const rec = this.index.get(name);
+		if (!rec) return null;
+		const words = wordCount(rec.text);
+		let plain = rec.text.replace(/\s+/g, ' ').trim();
+		if (rec.title && plain.toLowerCase().startsWith(rec.title.toLowerCase())) {
+			plain = plain.slice(rec.title.length).replace(/^[\s:–—-]+/, '').trim();
+		}
+		let excerpt = plain;
+		if (excerpt.length > 240) {
+			const cut = excerpt.slice(0, 240);
+			const lastSpace = cut.lastIndexOf(' ');
+			excerpt = (lastSpace > 140 ? cut.slice(0, lastSpace) : cut).trim() + ' …';
+		}
+		return {
+			path: name,
+			title: rec.title,
+			folder: name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '',
+			layer: this.layerOf(name),
+			tags: rec.tags,
+			wordCount: words,
+			readingTimeMin: readingTimeMinutes(words),
+			mtime: new Date(rec.mtimeMs).toISOString(),
+			excerpt,
+			backlinksCount: this.index.backlinks(name).length
+		};
+	}
+
+	graphData(opts: { includeWorking?: boolean; includeHidden?: boolean } = {}): GraphData {
+		const visible = new Map<string, PageRec>();
+		for (const p of this.index.pages.values()) {
+			if (p.path === MANIFEST_PAGE) continue;
+			if (p.hidden && !opts.includeHidden) continue;
+			if (!opts.includeWorking && this.layerOf(p.path) === 'working') continue;
+			visible.set(p.path, p);
+		}
+		const edgeSet = new Set<string>();
+		const edges: { source: string; target: string }[] = [];
+		const degrees = new Map<string, number>();
+		const backlinkCounts = new Map<string, number>();
+		const folders = new Set<string>();
+		for (const p of visible.values()) {
+			const top = p.path.includes('/') ? p.path.slice(0, p.path.indexOf('/')) : '';
+			if (top) folders.add(top);
+			for (const l of p.links) {
+				if (!l.target) continue;
+				const target = this.index.resolve(l.target, p.path);
+				if (!target || target === p.path || !visible.has(target)) continue;
+				const key = `${p.path}\0${target}`;
+				if (edgeSet.has(key)) continue;
+				edgeSet.add(key);
+				edges.push({ source: p.path, target });
+				degrees.set(p.path, (degrees.get(p.path) ?? 0) + 1);
+				degrees.set(target, (degrees.get(target) ?? 0) + 1);
+				backlinkCounts.set(target, (backlinkCounts.get(target) ?? 0) + 1);
+			}
+		}
+		const nodes = [...visible.values()]
+			.sort((a, b) => a.path.localeCompare(b.path))
+			.map((p) => ({
+				id: p.path,
+				title: p.title,
+				folder: p.path.includes('/') ? p.path.slice(0, p.path.indexOf('/')) : '',
+				layer: this.layerOf(p.path),
+				tags: p.tags,
+				degree: degrees.get(p.path) ?? 0,
+				backlinks: backlinkCounts.get(p.path) ?? 0,
+				words: wordCount(p.text)
+			}));
+		return { nodes, edges, folders: [...folders].sort((a, b) => a.localeCompare(b)) };
 	}
 
 	/**
@@ -1181,7 +1352,13 @@ export class Mdwiki {
 
 	// ---- navigation data -------------------------------------------------------------------
 
+	navKey(): string {
+		return `${this.index.version}:${this.manifest?.hash ?? ''}`;
+	}
+
 	tree(): TreeNode[] {
+		const key = this.navKey();
+		if (this.cachedTree?.key === key) return this.cachedTree.value;
 		const root: TreeNode = { name: '', stub: '', path: '', layer: 'reading', page: false, children: [] };
 		for (const p of this.index.list()) {
 			// the manifest is a system page with its own console (/manifest), not part of the note tree
@@ -1205,22 +1382,33 @@ export class Mdwiki {
 			n.children.forEach(sort);
 		};
 		sort(root);
+		this.cachedTree = { key, value: root.children };
 		return root.children;
 	}
 
 	recent(n = 8) {
-		return this.index
+		const key = this.navKey();
+		if (this.cachedRecent?.key !== key) this.cachedRecent = { key, byLimit: new Map() };
+		const hit = this.cachedRecent.byLimit.get(n);
+		if (hit) return hit;
+		const value = this.index
 			.recent(n + 1)
 			.filter((p) => p.path !== MANIFEST_PAGE)
 			.slice(0, n)
 			.map((p) => summary(p, this.layerOf(p.path)));
+		this.cachedRecent.byLimit.set(n, value);
+		return value;
 	}
 
 	titles() {
-		return this.index
+		const key = this.navKey();
+		if (this.cachedTitles?.key === key) return this.cachedTitles.value;
+		const value = this.index
 			.list()
 			.filter((p) => p.path !== MANIFEST_PAGE)
 			.map((p) => ({ path: p.path, title: p.title, layer: this.layerOf(p.path), mtimeMs: p.mtimeMs }));
+		this.cachedTitles = { key, value };
+		return value;
 	}
 
 	namespace(prefix: string) {
@@ -1241,15 +1429,23 @@ export class Mdwiki {
  */
 export function collectionRowsForIndex(store: CollectionStore, collectionId: string): SearchRowInput[] {
 	const collection = store.get(collectionId); // also the 404 for a vanished collection
-	const { properties, rows } = store.allRows(collectionId);
+	const { properties, rows } = store.allRows(collectionId, { includeContent: true });
 	const titleProp = properties.find((p) => p.type === 'title');
 	return rows.map((row) => {
 		const values = row.values as Record<string, unknown>;
 		const fields: { property: string; text: string }[] = [];
 		for (const prop of properties) {
 			if (prop.type === 'checkbox') continue;
-			const text = plainCellText(values[prop.name]);
+			let text: string;
+			if (prop.type === 'relation' && row.resolved_relations?.[prop.name]?.length) {
+				text = row.resolved_relations[prop.name].map((r) => r.title).join(', ');
+			} else {
+				text = plainCellText(values[prop.name]);
+			}
 			if (text) fields.push({ property: prop.name, text });
+		}
+		if (row.content && row.content.trim()) {
+			fields.push({ property: 'Notes', text: row.content.trim() });
 		}
 		return {
 			collectionId: collection.id,

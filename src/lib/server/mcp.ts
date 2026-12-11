@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { BRAND } from '../brand';
 import { mcpVersion } from '../version';
 import { getCollections } from './collection-service';
-import { AGGREGATE_FNS, FILTER_OPS } from './collections';
+import { AGGREGATE_FNS, FILTER_OPS, PROPERTY_TYPES, VIEW_LAYOUTS } from './collections';
 import { MdwikiError } from './errors';
 import type { Mdwiki } from './service';
 
@@ -270,22 +270,78 @@ export function buildMcpServer(mdwiki: Mdwiki): McpServer {
 		)
 	);
 	server.registerTool(
+		'create_collection',
+		{
+			description:
+				'Create a new collection (SQLite database) with typed properties. Must include exactly one title property; supports relation ({ target_collection_id }) and rollup ({ relation_property, fn, target_property? }) configs.',
+			inputSchema: {
+				name: z.string(),
+				icon: z.string().optional(),
+				properties: z.array(
+					z.object({
+						name: z.string(),
+						type: z.enum(PROPERTY_TYPES),
+						options: z.array(z.string()).optional(),
+						config: z.record(z.string(), z.unknown()).optional()
+					})
+				)
+			}
+		},
+		({ name, icon, properties }) => run(() => getCollections().create({ name, icon, properties }))
+	);
+	server.registerTool(
+		'add_collection_property',
+		{
+			description:
+				'Add a property to an existing collection (non-title). Supports select/multi_select options, relation config ({ target_collection_id }), and rollup config ({ relation_property, fn, target_property? }).',
+			inputSchema: {
+				id: collectionId,
+				name: z.string(),
+				type: z.enum(PROPERTY_TYPES),
+				options: z.array(z.string()).optional(),
+				config: z.record(z.string(), z.unknown()).optional()
+			}
+		},
+		({ id, name, type, options, config }) => run(() => getCollections().addProperty(id, { name, type, options, config }))
+	);
+	server.registerTool(
+		'get_collection_row',
+		{
+			description:
+				'Read a single collection row including its full Markdown content (row-as-page), resolved relation targets, incoming relation backlinks, and revision history.',
+			inputSchema: { id: collectionId, row_id: rowId }
+		},
+		({ id, row_id }) =>
+			run(() => {
+				const s = getCollections();
+				return { ...s.getRow(id, row_id), backlinks: s.rowBacklinks(id, row_id), revisions: s.history(id, row_id, 50) };
+			})
+	);
+	server.registerTool(
 		'create_collection_row',
 		{
 			description:
-				'Create a row. `values` is keyed by exact property name (see get_collection); each value is validated against the property type with the same rules as REST — unknown properties, bad select options and malformed numbers fail with 400 and write nothing. Not idempotent: calling twice creates two rows. The returned `updated_at` is the `base_updated_at` to pass to the next update_collection_row.',
-			inputSchema: { id: collectionId, values: valuesSchema, agent: mcpAgent }
+				'Create a row. `values` is keyed by exact property name (see get_collection); each value is validated against the property type with the same rules as REST — unknown properties, bad select options and malformed numbers fail with 400 and write nothing. Optional `content` sets the Markdown body of the row. Not idempotent: calling twice creates two rows. The returned `updated_at` is the `base_updated_at` to pass to the next update_collection_row.',
+			inputSchema: { id: collectionId, values: valuesSchema, content: z.string().optional(), agent: mcpAgent }
 		},
-		({ id, values, agent }) => run(() => getCollections().createRow(id, values, actorOf(agent)))
+		({ id, values, content, agent }) => run(() => getCollections().createRow(id, values, actorOf(agent), content))
 	);
 	server.registerTool(
 		'update_collection_row',
 		{
 			description:
-				'Update a row; only the properties present in `values` change and null clears a cell. With `base_updated_at` (the `updated_at` you read) the update fails with a conflict if the row changed meanwhile: the error carries `current` (the actual `updated_at`) — re-read the row, re-apply your change and retry. Omitted, the write is last-write-wins like REST. Validation is the same as create_collection_row.',
-			inputSchema: { id: collectionId, row_id: rowId, values: valuesSchema, base_updated_at: z.string().optional(), agent: mcpAgent }
+				'Update a row; only the properties present in `values` change and null clears a cell. Optional `content` updates the Markdown body of the row. With `base_updated_at` (the `updated_at` you read) the update fails with a conflict if the row changed meanwhile: the error carries `current` (the actual `updated_at`) — re-read the row, re-apply your change and retry. Omitted, the write is last-write-wins like REST. Validation is the same as create_collection_row.',
+			inputSchema: {
+				id: collectionId,
+				row_id: rowId,
+				values: valuesSchema.optional(),
+				content: z.string().optional(),
+				base_updated_at: z.string().optional(),
+				agent: mcpAgent
+			}
 		},
-		({ id, row_id, values, base_updated_at, agent }) => run(() => getCollections().updateRow(id, row_id, values, actorOf(agent), base_updated_at))
+		({ id, row_id, values, content, base_updated_at, agent }) =>
+			run(() => getCollections().updateRow(id, row_id, values ?? {}, actorOf(agent), base_updated_at, content))
 	);
 	server.registerTool(
 		'delete_collection_row',
@@ -303,7 +359,7 @@ export function buildMcpServer(mdwiki: Mdwiki): McpServer {
 		'save_collection_view',
 		{
 			description:
-				'Create a saved view of a collection: name plus optional filters, sorts, columns, group_by and aggregates — everything the UI can save. Validation is the same as REST: unknown properties and function/type violations fail with 400 and change nothing. Views are not revision-tracked, so no actor is recorded. Returns the saved view; use its `id` as `view` in query_collection_rows.',
+				'Create a saved view of a collection: name plus optional filters, sorts, columns, group_by, aggregates, layout (table, board, gallery) and board_by — everything the UI can save. Validation is the same as REST: unknown properties and function/type violations fail with 400 and change nothing. Views are not revision-tracked, so no actor is recorded. Returns the saved view; use its `id` as `view` in query_collection_rows.',
 			inputSchema: {
 				id: collectionId,
 				name: z.string(),
@@ -311,17 +367,21 @@ export function buildMcpServer(mdwiki: Mdwiki): McpServer {
 				sorts: z.array(sortSchema).optional(),
 				columns: z.array(z.string()).optional(),
 				group_by: groupSchema.optional(),
-				aggregates: aggregatesSchema.optional()
+				aggregates: aggregatesSchema.optional(),
+				layout: z.enum(VIEW_LAYOUTS).optional(),
+				board_by: z.string().optional()
 			}
 		},
-		({ id, name, filters, sorts, columns, group_by, aggregates }) => run(() =>
+		({ id, name, filters, sorts, columns, group_by, aggregates, layout, board_by }) => run(() =>
 			getCollections().saveView(id, {
 				name,
 				filters,
 				sorts,
 				columns,
 				group_by: group_by ? { property: group_by.property, direction: group_by.direction ?? 'asc' } : undefined,
-				aggregates
+				aggregates,
+				layout,
+				board_by
 			})
 		)
 

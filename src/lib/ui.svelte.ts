@@ -14,10 +14,37 @@ export const ui = $state({
 	/** pages that changed a moment ago (flashed in the tree and the recent list) */
 	flash: new Set<string>(),
 	/** sidebar layer filter; persisted locally, default reading */
-	layerView: 'reading' as LayerView
+	layerView: 'reading' as LayerView,
+	/** distraction-free Focus mode (hides left/right panels and centers prose) */
+	focusMode: false,
+	/** keyboard shortcuts cheat-sheet modal visibility */
+	shortcutsOpen: false,
+	/** monotonic cache-buster incremented on live updates */
+	dataVersion: 0,
+	/** lightbox payload for clicked article images and diagrams */
+	lightbox: null as null | { kind: 'image' | 'svg'; src?: string; svgHtml?: string; alt: string }
 });
 
 const LAYER_KEY = 'stichpunkt.layers';
+const FOCUS_KEY = 'stichpunkt.focus';
+
+export function storedFocusMode(): boolean {
+	try {
+		return localStorage.getItem(FOCUS_KEY) === '1';
+	} catch {
+		return false;
+	}
+}
+
+export function toggleFocusMode(next?: boolean): boolean {
+	ui.focusMode = next ?? !ui.focusMode;
+	try {
+		localStorage.setItem(FOCUS_KEY, ui.focusMode ? '1' : '0');
+	} catch {
+		/* private mode */
+	}
+	return ui.focusMode;
+}
 
 export function setLayerView(view: LayerView) {
 	ui.layerView = view;

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import '../app.css';
 	import { BRAND, BRAND_REPO, BRAND_TAGLINE } from '#lib/brand';
-	import { afterNavigate, invalidateAll } from '$app/navigation';
+	import { afterNavigate, goto, invalidateAll } from '$app/navigation';
 	import { page } from '$app/state';
 	import Icon from '#lib/components/Icon.svelte';
 	import ThemeSwitch from '#lib/components/ThemeSwitch.svelte';
@@ -10,9 +10,10 @@
 	import Tree from '#lib/components/Tree.svelte';
 	import Drawer from '#lib/components/Drawer.svelte';
 	import LayerSwitch from '#lib/components/LayerSwitch.svelte';
+	import Lightbox from '#lib/components/Lightbox.svelte';
 	import { APP_VERSION, APP_COMMIT, shortCommit } from '#lib/version';
 	import { startLive } from '#lib/client/live';
-	import { storedLayerView, ui, visit } from '#lib/ui.svelte';
+	import { storedFocusMode, storedLayerView, toggleFocusMode, toast, ui, visit } from '#lib/ui.svelte';
 	import { install, listenForInstall, pwa } from '#lib/client/pwa.svelte';
 	import { dismissUpdate, update, watchForUpdates } from '#lib/client/update.svelte';
 	import { layerInView } from '#lib/layers';
@@ -54,6 +55,9 @@
 	);
 	const onManifest = $derived(page.url.pathname === '/manifest');
 	const onActivity = $derived(page.url.pathname === '/activity');
+	const onDatabases = $derived(page.url.pathname.startsWith('/databases'));
+	const onGraph = $derived(page.url.pathname === '/graph');
+	const onHealth = $derived(page.url.pathname === '/health');
 	let treeOpen = $state(true);
 	let panelOpen = $state(true);
 
@@ -77,6 +81,7 @@
 
 	onMount(() => {
 		ui.layerView = storedLayerView();
+		ui.focusMode = storedFocusMode();
 		try {
 			treeOpen = localStorage.getItem('stichpunkt.tree') !== '0';
 			panelOpen = localStorage.getItem('stichpunkt.panel') !== '0';
@@ -121,11 +126,18 @@
 		return !!s && !s.isCollapsed && !!s.anchorNode && !!document.querySelector('.main')?.contains(s.anchorNode);
 	}
 
+	/** the user is typing inside an inline database cell or peek form */
+	function editingInline() {
+		const el = document.activeElement as HTMLElement | null;
+		return !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) && !!el.closest('.database, .peek');
+	}
+
 	let reloading = false;
 	let again = false;
 	let flashTimer: ReturnType<typeof setTimeout>;
 	/** content changed on the server: reload the data, then flash what changed in the tree and the recent list */
 	async function reload(paths: string[] | null) {
+		ui.dataVersion += 1;
 		if (selecting()) {
 			const wait = () => {
 				if (selecting()) return;
@@ -133,6 +145,16 @@
 				void reload(paths);
 			};
 			document.addEventListener('selectionchange', wait);
+			return;
+		}
+		if (editingInline()) {
+			const onDone = () => {
+				if (editingInline()) return;
+				document.removeEventListener('focusout', onDone);
+				void reload(paths);
+			};
+			document.addEventListener('focusout', onDone);
+			toast('Updated on server', { label: 'Refresh', run: () => void reload(null) });
 			return;
 		}
 		if (reloading) {
@@ -226,20 +248,72 @@
 		return !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
 	}
 
+	let gPending = false;
+	let gTimer: ReturnType<typeof setTimeout> | undefined;
+
 	function onkey(e: KeyboardEvent) {
 		if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
 			e.preventDefault();
 			ui.switcher = ui.switcher ? null : 'switch';
-		} else if (e.key === 'Escape') {
-			if (ui.sheet) ui.sheet = false;
+			return;
+		}
+		if (e.key === 'Escape') {
+			if (ui.lightbox) ui.lightbox = null;
+			else if (ui.shortcutsOpen) ui.shortcutsOpen = false;
+			else if (ui.switcher) ui.switcher = null;
+			else if (ui.sheet) ui.sheet = false;
 			else if (ui.drawer) closeDrawer();
+			else if (ui.focusMode) toggleFocusMode(false);
+			return;
+		}
+		if (e.metaKey || e.ctrlKey || e.altKey || typing(e.target) || ui.switcher || ui.lightbox) return;
+
+		if (gPending) {
+			gPending = false;
+			clearTimeout(gTimer);
+			const k = e.key.toLowerCase();
+			const routes: Record<string, string> = {
+				h: '/',
+				d: '/databases',
+				g: '/graph',
+				a: '/activity',
+				l: '/health',
+				s: '/search',
+				m: '/manifest'
+			};
+			if (routes[k]) {
+				e.preventDefault();
+				void goto(routes[k]);
+			}
+			return;
+		}
+
+		if (e.key === '/') {
+			e.preventDefault();
+			ui.switcher = 'switch';
+		} else if (e.key === '[') {
+			e.preventDefault();
+			toggleTree();
+		} else if (e.key === ']') {
+			e.preventDefault();
+			togglePanel();
+		} else if (e.key === 'f') {
+			e.preventDefault();
+			toggleFocusMode();
+		} else if (e.key === '?') {
+			e.preventDefault();
+			ui.shortcutsOpen = !ui.shortcutsOpen;
+		} else if (e.key === 'g') {
+			gPending = true;
+			clearTimeout(gTimer);
+			gTimer = setTimeout(() => (gPending = false), 900);
 		}
 	}
 </script>
 
 <svelte:window onkeydown={onkey} onpopstate={onpop} />
 
-<div class="app" class:tree-closed={!treeOpen} class:panel-closed={!panelOpen}>
+<div class="app" class:tree-closed={!treeOpen} class:panel-closed={!panelOpen} class:focus-mode={ui.focusMode}>
 	<header class="top">
 		<button class="icon col-toggle" onclick={toggleTree} aria-label="Toggle navigation column" aria-pressed={treeOpen} title="Toggle navigation column"><Icon name="sidebar-left" size={18} /></button>
 		<a class="brand" href="/" title={BRAND_TAGLINE}>{BRAND}<span class="brand-dot">.</span></a>
@@ -273,7 +347,9 @@
 					Manifest <span class="sys-state {manifestState}" aria-hidden="true"></span>
 				</a>
 			</li>
-			<li><a href="/databases" class:active={page.url.pathname.startsWith('/databases')}>Databases</a></li>
+			<li><a href="/databases" class:active={onDatabases}>Databases</a></li>
+			<li><a href="/graph" class:active={onGraph}>Graph</a></li>
+			<li><a href="/health" class:active={onHealth}>Health</a></li>
 			<li><a href="/activity" class:active={onActivity}>Activity</a></li>
 		</ul>
 	</aside>
@@ -301,7 +377,7 @@
 	</nav>
 
 	{#if ui.drawer}
-		<Drawer tree={visibleTree} recent={visibleRecent} tags={data.tags} layerLabels={layerLabels} layersEnabled={layersEnabled} {current} {manifestState} {manifestTitle} manifestActive={onManifest} activityActive={onActivity} onclose={closeDrawer} />
+		<Drawer tree={visibleTree} recent={visibleRecent} tags={data.tags} layerLabels={layerLabels} layersEnabled={layersEnabled} {current} {manifestState} {manifestTitle} manifestActive={onManifest} activityActive={onActivity} databasesActive={onDatabases} graphActive={onGraph} healthActive={onHealth} onclose={closeDrawer} />
 	{/if}
 
 	{#if ui.sheet && view}
@@ -314,7 +390,47 @@
 		</div>
 	{/if}
 
-	<Switcher />
+	<Switcher {toggleTree} {togglePanel} />
+	<Lightbox />
+
+	{#if ui.shortcutsOpen}
+		<div class="overlay" role="presentation" onclick={() => (ui.shortcutsOpen = false)}>
+			<!-- svelte-ignore a11y_click_events_have_key_events -- stops propagation to scrim -->
+			<div class="shortcuts-modal" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" tabindex="-1" onclick={(e) => e.stopPropagation()}>
+				<header class="sc-head">
+					<h2>Keyboard shortcuts</h2>
+					<button class="btn small" type="button" onclick={() => (ui.shortcutsOpen = false)}>Close</button>
+				</header>
+				<div class="sc-grid">
+					<div>
+						<h3>Navigation</h3>
+						<dl>
+							<dt><kbd>⌘K</kbd> / <kbd>/</kbd></dt><dd>Command palette &amp; switcher</dd>
+							<dt><kbd>g</kbd> <kbd>h</kbd></dt><dd>Home</dd>
+							<dt><kbd>g</kbd> <kbd>d</kbd></dt><dd>Databases</dd>
+							<dt><kbd>g</kbd> <kbd>g</kbd></dt><dd>Knowledge Graph</dd>
+							<dt><kbd>g</kbd> <kbd>l</kbd></dt><dd>Link Health</dd>
+							<dt><kbd>g</kbd> <kbd>a</kbd></dt><dd>Activity</dd>
+							<dt><kbd>g</kbd> <kbd>s</kbd></dt><dd>Full-text search</dd>
+							<dt><kbd>g</kbd> <kbd>m</kbd></dt><dd>Manifest</dd>
+						</dl>
+					</div>
+					<div>
+						<h3>Workspace &amp; Palette</h3>
+						<dl>
+							<dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Toggle sidebars</dd>
+							<dt><kbd>f</kbd></dt><dd>Focus mode</dd>
+							<dt><kbd>&gt;</kbd></dt><dd>Commands in palette</dd>
+							<dt><kbd>#</kbd></dt><dd>Filter tags in palette</dd>
+							<dt><kbd>@</kbd></dt><dd>Jump headings on page</dd>
+							<dt><kbd>?</kbd></dt><dd>Show this shortcut list</dd>
+							<dt><kbd>esc</kbd></dt><dd>Close modal / exit focus</dd>
+						</dl>
+					</div>
+				</div>
+			</div>
+		</div>
+	{/if}
 	{#if update.available && !update.dismissed}
 		<div class="update-hint" role="status">
 			<span>New version available</span>

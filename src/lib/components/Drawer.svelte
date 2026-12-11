@@ -27,6 +27,9 @@
 		manifestTitle = 'Manifest',
 		manifestActive = false,
 		activityActive = false,
+		databasesActive = false,
+		graphActive = false,
+		healthActive = false,
 		onclose
 	}: {
 		tree: Node[];
@@ -39,6 +42,9 @@
 		manifestTitle?: string;
 		manifestActive?: boolean;
 		activityActive?: boolean;
+		databasesActive?: boolean;
+		graphActive?: boolean;
+		healthActive?: boolean;
 		/** `navigating` tells the layout that a page change follows, so it must not pop the marker entry */
 		onclose: (opts?: { navigating?: boolean }) => void;
 	} = $props();
@@ -139,7 +145,9 @@
 						Manifest <span class="sys-state {manifestState}" aria-hidden="true"></span>
 					</a>
 				</li>
-				<li><a href="/databases">Databases</a></li>
+				<li><a href="/databases" class:active={databasesActive}>Databases</a></li>
+				<li><a href="/graph" class:active={graphActive}>Graph</a></li>
+				<li><a href="/health" class:active={healthActive}>Health</a></li>
 				<li><a href="/activity" class:active={activityActive}>Activity</a></li>
 			</ul>
 			<h2>Pages</h2>

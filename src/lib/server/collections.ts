@@ -17,8 +17,40 @@ import { runMigrations } from './migrations';
  * every query is parameterised.
  */
 
-export const PROPERTY_TYPES = ['title', 'text', 'number', 'select', 'multi_select', 'date', 'checkbox', 'url', 'email'] as const;
+export const PROPERTY_TYPES = ['title', 'text', 'number', 'select', 'multi_select', 'date', 'checkbox', 'url', 'email', 'relation', 'rollup'] as const;
 export type PropertyType = (typeof PROPERTY_TYPES)[number];
+
+export const VIEW_LAYOUTS = ['table', 'board', 'gallery'] as const;
+export type ViewLayout = (typeof VIEW_LAYOUTS)[number];
+
+export const ROLLUP_FNS = ['count', 'sum', 'average', 'min', 'max'] as const;
+export type RollupFn = (typeof ROLLUP_FNS)[number];
+
+export interface RelationConfig {
+	target_collection_id: string;
+}
+
+export interface RollupConfig {
+	relation_property: string;
+	target_property?: string;
+	fn: RollupFn;
+}
+
+export type PropertyConfig = RelationConfig | RollupConfig;
+
+export interface ResolvedRelation {
+	id: string;
+	title: string;
+	collection_id: string;
+}
+
+export interface RowBacklink {
+	collection_id: string;
+	collection_name: string;
+	property_name: string;
+	row_id: string;
+	title: string;
+}
 
 export const FILTER_OPS = [
 	'eq',
@@ -64,6 +96,7 @@ export interface Property {
 	name: string;
 	type: PropertyType;
 	options: string[] | null;
+	config?: PropertyConfig | null;
 	position: number;
 }
 
@@ -86,6 +119,8 @@ export interface CollectionView {
 	columns: string[] | null;
 	group_by: GroupBy | null;
 	aggregates: Aggregates;
+	layout: ViewLayout;
+	board_by: string | null;
 	position: number;
 }
 
@@ -110,6 +145,9 @@ export interface RowRecord {
 	created_at: string;
 	updated_at: string;
 	values: Record<string, unknown>;
+	has_content?: boolean;
+	content?: string;
+	resolved_relations?: Record<string, ResolvedRelation[]>;
 }
 
 export interface RowQuery {
@@ -160,6 +198,7 @@ const MAX_LIMIT = 500;
 const DEFAULT_LIMIT = 100;
 const MAX_FILTERS = 20;
 const MAX_SORTS = 5;
+const MAX_ROW_CONTENT_BYTES = 1024 * 1024;
 /** Ceiling on aggregate entries per view; the UI builds its defaults under the same cap. */
 export const MAX_AGGREGATES = 20;
 
@@ -270,11 +309,42 @@ function parseAggregates(raw: unknown): Aggregates {
 	return out;
 }
 
-/** Per-type allowances: count/count_values always; sum/average numbers; min/max ordered scalars. */
+/** Per-type allowances: count/count_values always; sum/average numbers & rollups; min/max ordered scalars & rollups. */
 export function aggregateAllowed(fn: AggregateFn, type: PropertyType): boolean {
 	if (fn === 'count' || fn === 'count_values') return true;
-	if (fn === 'sum' || fn === 'average') return type === 'number';
-	return type === 'number' || type === 'date' || type === 'text' || type === 'title' || type === 'url' || type === 'email';
+	if (fn === 'sum' || fn === 'average') return type === 'number' || type === 'rollup';
+	return type === 'number' || type === 'date' || type === 'text' || type === 'title' || type === 'url' || type === 'email' || type === 'rollup';
+}
+
+function parseViewLayout(raw: unknown): ViewLayout {
+	if (raw === undefined || raw === null || raw === '') return 'table';
+	if (typeof raw !== 'string' || !(VIEW_LAYOUTS as readonly string[]).includes(raw)) {
+		fail(400, 'bad_view', `layout must be one of ${VIEW_LAYOUTS.join(', ')}`);
+	}
+	return raw as ViewLayout;
+}
+
+function parseBoardBy(raw: unknown): string | null {
+	if (raw === undefined || raw === null || raw === '') return null;
+	return asString(raw, 'board_by', 80);
+}
+
+function parseStoredConfig(raw: unknown): PropertyConfig | null {
+	if (typeof raw !== 'string' || !raw) return null;
+	try {
+		return JSON.parse(raw) as PropertyConfig;
+	} catch {
+		return null;
+	}
+}
+
+function validateRowContent(content: unknown): string | undefined {
+	if (content === undefined) return undefined;
+	if (typeof content !== 'string') fail(400, 'bad_content', 'content must be a string');
+	if (Buffer.byteLength(content, 'utf8') > MAX_ROW_CONTENT_BYTES) {
+		fail(413, 'too_large', `Row content exceeds the limit of ${MAX_ROW_CONTENT_BYTES} bytes`);
+	}
+	return content;
 }
 
 /** Bulk targets: 1..500 rows, deduplicated by row id; the cap follows `MAX_LIMIT`. */
@@ -309,12 +379,18 @@ function clampLimit(n: unknown): number {
 export class CollectionStore {
 	private readonly db: DatabaseSync;
 	private readonly listeners = new Set<(collectionId: string) => void>();
+	private _version = 0;
 
 	private constructor(
 		readonly file: string,
 		db: DatabaseSync
 	) {
 		this.db = db;
+	}
+
+	/** Monotonically incremented whenever any collection, property, view or row changes. */
+	get version(): number {
+		return this._version;
 	}
 
 	/**
@@ -329,6 +405,10 @@ export class CollectionStore {
 		const db = new DatabaseSync(file);
 		try {
 			db.exec('PRAGMA journal_mode = WAL;');
+			db.exec('PRAGMA synchronous = NORMAL;');
+			db.exec('PRAGMA temp_store = MEMORY;');
+			db.exec('PRAGMA cache_size = -16000;');
+			db.exec('PRAGMA mmap_size = 67108864;');
 			db.exec('PRAGMA foreign_keys = ON;');
 			db.exec('PRAGMA busy_timeout = 5000;');
 			runMigrations(db, file, { backup: exists });
@@ -350,6 +430,7 @@ export class CollectionStore {
 	}
 
 	private notify(collectionId: string): void {
+		this._version++;
 		for (const fn of this.listeners) {
 			try {
 				fn(collectionId);
@@ -363,13 +444,39 @@ export class CollectionStore {
 
 	list(): CollectionSummary[] {
 		const rows = this.db.prepare('SELECT * FROM collection ORDER BY name COLLATE NOCASE').all() as Record<string, unknown>[];
+		if (rows.length === 0) return [];
+		const propRows = this.db
+			.prepare('SELECT collection_id, id, name, type, options, config, position FROM property ORDER BY collection_id, position, name')
+			.all() as Record<string, unknown>[];
+		const propsByCol = new Map<string, Property[]>();
+		for (const r of propRows) {
+			const cid = r.collection_id as string;
+			let list = propsByCol.get(cid);
+			if (!list) propsByCol.set(cid, (list = []));
+			list.push({
+				id: r.id as string,
+				name: r.name as string,
+				type: r.type as PropertyType,
+				options: r.options ? (JSON.parse(r.options as string) as string[]) : null,
+				config: parseStoredConfig(r.config),
+				position: r.position as number
+			});
+		}
+		const rowCounts = new Map<string, number>();
+		for (const r of this.db.prepare('SELECT collection_id, count(*) AS n FROM "row" GROUP BY collection_id').all() as { collection_id: string; n: number }[]) {
+			rowCounts.set(r.collection_id, r.n);
+		}
+		const viewCounts = new Map<string, number>();
+		for (const r of this.db.prepare('SELECT collection_id, count(*) AS n FROM "view" GROUP BY collection_id').all() as { collection_id: string; n: number }[]) {
+			viewCounts.set(r.collection_id, r.n);
+		}
 		return rows.map((row) => {
 			const id = row.id as string;
 			return {
 				...this.collectionFields(row),
-				properties: this.properties(id),
-				row_count: (this.db.prepare('SELECT count(*) AS n FROM "row" WHERE collection_id = ?').get(id) as { n: number }).n,
-				view_count: (this.db.prepare('SELECT count(*) AS n FROM "view" WHERE collection_id = ?').get(id) as { n: number }).n
+				properties: propsByCol.get(id) ?? [],
+				row_count: rowCounts.get(id) ?? 0,
+				view_count: viewCounts.get(id) ?? 0
 			};
 		});
 	}
@@ -392,18 +499,36 @@ export class CollectionStore {
 			fail(400, 'bad_request', 'properties must be a non-empty array');
 		}
 		if (input.properties.length > 100) fail(400, 'bad_request', 'at most 100 properties are allowed');
-		const props = input.properties.map((raw, i) => this.propertyInput(raw, i));
-		if (props.filter((p) => p.type === 'title').length !== 1) fail(400, 'bad_request', 'exactly one title property is required');
-		if (new Set(props.map((p) => p.name.toLowerCase())).size !== props.length) fail(400, 'bad_request', 'property names must be unique');
-
 		const id = randomUUID();
+		const existingCols = new Map(this.list().map((c) => [c.id, c]));
+		const rawInputs = input.properties.map((raw, i) => this.propertyInput(raw, i));
+		if (rawInputs.filter((p) => p.type === 'title').length !== 1) fail(400, 'bad_request', 'exactly one title property is required');
+		if (new Set(rawInputs.map((p) => p.name.toLowerCase())).size !== rawInputs.length) fail(400, 'bad_request', 'property names must be unique');
+
+		// First validate relation configs (so rollups created in the same payload can resolve them), then rollups
+		const validated: { name: string; type: PropertyType; options: string[] | null; config: PropertyConfig | null; position: number }[] = [];
+		for (const p of rawInputs) {
+			const config =
+				p.type === 'relation'
+					? this.validateRelationConfig(p.rawConfig, existingCols, id)
+					: p.type === 'rollup'
+						? null
+						: this.assertNoConfig(p.type, p.rawConfig);
+			validated.push({ name: p.name, type: p.type, options: p.options, config, position: p.position });
+		}
+		for (let i = 0; i < rawInputs.length; i++) {
+			if (rawInputs[i].type === 'rollup') {
+				validated[i].config = this.validateRollupConfig(rawInputs[i].rawConfig, validated, existingCols, id);
+			}
+		}
+
 		const at = nowIso();
 		this.transaction(() => {
 			this.db.prepare('INSERT INTO collection (id, name, icon, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(id, name, icon, at, at);
-			props.forEach((p, i) => {
+			validated.forEach((p, i) => {
 				this.db
-					.prepare('INSERT INTO property (id, collection_id, name, type, options, position) VALUES (?, ?, ?, ?, ?, ?)')
-					.run(randomUUID(), id, p.name, p.type, p.options ? JSON.stringify(p.options) : null, i);
+					.prepare('INSERT INTO property (id, collection_id, name, type, options, config, position) VALUES (?, ?, ?, ?, ?, ?, ?)')
+					.run(randomUUID(), id, p.name, p.type, p.options ? JSON.stringify(p.options) : null, p.config ? JSON.stringify(p.config) : null, i);
 			});
 		});
 		this.notify(id);
@@ -429,13 +554,14 @@ export class CollectionStore {
 
 	properties(collectionId: string): Property[] {
 		const rows = this.db
-			.prepare('SELECT id, name, type, options, position FROM property WHERE collection_id = ? ORDER BY position, name')
+			.prepare('SELECT id, name, type, options, config, position FROM property WHERE collection_id = ? ORDER BY position, name')
 			.all(collectionId) as Record<string, unknown>[];
 		return rows.map((r) => ({
 			id: r.id as string,
 			name: r.name as string,
 			type: r.type as PropertyType,
 			options: r.options ? (JSON.parse(r.options as string) as string[]) : null,
+			config: parseStoredConfig(r.config),
 			position: r.position as number
 		}));
 	}
@@ -446,15 +572,56 @@ export class CollectionStore {
 		const input = this.propertyInput(raw, props.length);
 		if (input.type === 'title') fail(400, 'bad_request', 'a collection has exactly one title property');
 		if (props.some((p) => p.name.toLowerCase() === input.name.toLowerCase())) fail(409, 'conflict', 'a property with that name exists');
+		const existingCols = new Map(this.list().map((c) => [c.id, c]));
+		const config =
+			input.type === 'relation'
+				? this.validateRelationConfig(input.rawConfig, existingCols, collectionId)
+				: input.type === 'rollup'
+					? this.validateRollupConfig(input.rawConfig, props, existingCols, collectionId)
+					: this.assertNoConfig(input.type, input.rawConfig);
 		const id = randomUUID();
 		this.transaction(() => {
 			this.db
-				.prepare('INSERT INTO property (id, collection_id, name, type, options, position) VALUES (?, ?, ?, ?, ?, ?)')
-				.run(id, collectionId, input.name, input.type, input.options ? JSON.stringify(input.options) : null, input.position);
+				.prepare('INSERT INTO property (id, collection_id, name, type, options, config, position) VALUES (?, ?, ?, ?, ?, ?, ?)')
+				.run(id, collectionId, input.name, input.type, input.options ? JSON.stringify(input.options) : null, config ? JSON.stringify(config) : null, input.position);
 			this.db.prepare('UPDATE collection SET updated_at = ? WHERE id = ?').run(nowIso(), collectionId);
 		});
 		this.notify(collectionId);
 		return this.properties(collectionId).find((p) => p.id === id)!;
+	}
+
+	updateProperty(collectionId: string, propertyId: string, input: { name?: unknown; options?: unknown; config?: unknown }): Property {
+		const props = this.properties(collectionId);
+		const current = props.find((p) => p.id === propertyId);
+		if (!current) fail(404, 'not_found', `Property "${propertyId}" does not exist`);
+		const name = input.name === undefined ? current.name : asString(input.name, 'property name', 80);
+		if (props.some((p) => p.id !== propertyId && p.name.toLowerCase() === name.toLowerCase())) {
+			fail(409, 'conflict', 'a property with that name exists');
+		}
+		const options =
+			input.options === undefined
+				? current.options
+				: current.type === 'select' || current.type === 'multi_select'
+					? parseOptions(input.options)
+					: null;
+		let config = current.config ?? null;
+		if (input.config !== undefined) {
+			const existingCols = new Map(this.list().map((c) => [c.id, c]));
+			config =
+				current.type === 'relation'
+					? this.validateRelationConfig(input.config, existingCols, collectionId)
+					: current.type === 'rollup'
+						? this.validateRollupConfig(input.config, props, existingCols, collectionId)
+						: this.assertNoConfig(current.type, input.config);
+		}
+		this.transaction(() => {
+			this.db
+				.prepare('UPDATE property SET name = ?, options = ?, config = ? WHERE id = ? AND collection_id = ?')
+				.run(name, options ? JSON.stringify(options) : null, config ? JSON.stringify(config) : null, propertyId, collectionId);
+			this.db.prepare('UPDATE collection SET updated_at = ? WHERE id = ?').run(nowIso(), collectionId);
+		});
+		this.notify(collectionId);
+		return this.properties(collectionId).find((p) => p.id === propertyId)!;
 	}
 
 	deleteProperty(collectionId: string, propertyId: string): void {
@@ -479,7 +646,8 @@ export class CollectionStore {
 		/** Column aggregates over the whole filtered set, null without aggregates. */
 		aggregates: Record<string, { fn: AggregateFn; value: number | string | null }> | null;
 	} {
-		this.get(collectionId);
+		const exists = this.db.prepare('SELECT 1 FROM collection WHERE id = ?').get(collectionId);
+		if (!exists) fail(404, 'not_found', `Collection "${collectionId}" does not exist`);
 		const properties = this.properties(collectionId);
 		const byName = new Map(properties.map((p) => [p.name.toLowerCase(), p]));
 		const filters = parseFilters(input.filters);
@@ -529,6 +697,7 @@ export class CollectionStore {
 		filters.forEach((filter, i) => {
 			const prop = byName.get(filter.property.toLowerCase());
 			if (!prop) fail(400, 'bad_filter', `Unknown property "${filter.property}"`);
+			if (prop.type === 'rollup') fail(400, 'bad_filter', `Filtering by computed rollup property "${prop.name}" is not supported`);
 			where.push(this.filterSql(prop, filter, i, params));
 		});
 
@@ -537,6 +706,16 @@ export class CollectionStore {
 		let groupProp: Property | null = null;
 		if (groupBy) {
 			groupProp = byName.get(groupBy.property.toLowerCase())!;
+			if (groupProp.type === 'rollup') {
+				if (groupIsView) {
+					groupBy = null;
+					groupProp = null;
+				} else {
+					fail(400, 'bad_group', `Grouping by computed rollup property "${groupProp.name}" is not supported`);
+				}
+			}
+		}
+		if (groupBy && groupProp) {
 			joins.push('LEFT JOIN cell g0 ON g0.row_id = r.id AND g0.property_id = @g0p');
 			params.g0p = groupProp.id;
 			const dir = groupBy.direction === 'desc' ? 'DESC' : 'ASC';
@@ -545,13 +724,17 @@ export class CollectionStore {
 			order.push(`${this.groupKeySql(groupProp, 'g0')} IS NULL`, `${this.orderExpr(groupProp, 'g0')} ${dir}`);
 		}
 		const aggregateEntries = Object.entries(aggregates).map(([property, fn]) => ({ property, fn, prop: byName.get(property.toLowerCase())! }));
-		aggregateEntries.forEach((entry, i) => {
+		const sqlAggregateEntries = aggregateEntries.filter((e) => e.prop.type !== 'rollup');
+		const rollupAggregateEntries = aggregateEntries.filter((e) => e.prop.type === 'rollup');
+		sqlAggregateEntries.forEach((entry, i) => {
 			joins.push(`LEFT JOIN cell a${i} ON a${i}.row_id = r.id AND a${i}.property_id = @a${i}p`);
 			params[`a${i}p`] = entry.prop.id;
 		});
+		const hasRollupSort = sorts.some((s) => byName.get(s.property.toLowerCase())?.type === 'rollup');
 		sorts.forEach((sort, i) => {
 			const prop = byName.get(sort.property.toLowerCase());
 			if (!prop) fail(400, 'bad_sort', `Unknown property "${sort.property}"`);
+			if (prop.type === 'rollup') return;
 			joins.push(`LEFT JOIN cell s${i} ON s${i}.row_id = r.id AND s${i}.property_id = @s${i}p`);
 			params[`s${i}p`] = prop.id;
 			const dir = sort.direction === 'desc' ? 'DESC' : 'ASC';
@@ -560,7 +743,7 @@ export class CollectionStore {
 		order.push('r.position, r.id');
 
 		const from = `FROM "row" r ${joins.join(' ')} WHERE ${where.join(' AND ')}`;
-		const total = (this.db.prepare(`SELECT count(*) AS n ${from}`).get(params) as { n: number }).n;
+		let total = 0;
 
 		let groups: GroupInfo[] | null = null;
 		if (groupBy && groupProp) {
@@ -572,12 +755,14 @@ export class CollectionStore {
 				.prepare(`SELECT ${key} AS grp, count(*) AS n ${from} GROUP BY grp ORDER BY ${key} IS NULL, ${this.orderExpr(groupProp, 'g0')} ${dir}, grp`)
 				.all(params) as { grp: string | null; n: number }[];
 			groups = groupRows.map((g) => ({ key: g.grp, count: g.n }));
+			total = groupRows.reduce((sum, g) => sum + g.n, 0);
 		}
 
 		let aggregateValues: Record<string, { fn: AggregateFn; value: number | string | null }> | null = null;
-		if (aggregateEntries.length > 0) {
-			const select: string[] = [];
-			aggregateEntries.forEach((entry, i) => {
+		if (aggregateEntries.length > 0) aggregateValues = {};
+		if (sqlAggregateEntries.length > 0) {
+			const select: string[] = ['count(*) AS _agg_total'];
+			sqlAggregateEntries.forEach((entry, i) => {
 				const filled = this.filledSql(`a${i}`);
 				const jsonValue = `json_extract(a${i}.value, '$')`;
 				if (entry.fn === 'count') select.push(`count(*) AS agg${i}`);
@@ -590,8 +775,8 @@ export class CollectionStore {
 				if (entry.fn === 'average') select.push(`count(CASE WHEN ${filled} THEN 1 END) AS agg${i}_n`);
 			});
 			const computed = this.db.prepare(`SELECT ${select.join(', ')} ${from}`).get(params) as Record<string, unknown>;
-			aggregateValues = {};
-			aggregateEntries.forEach((entry, i) => {
+			if (!groups) total = Number(computed._agg_total ?? 0);
+			sqlAggregateEntries.forEach((entry, i) => {
 				const raw = computed[`agg${i}`];
 				let value: number | string | null;
 				if (raw === null || raw === undefined) value = null;
@@ -604,11 +789,15 @@ export class CollectionStore {
 				}
 				aggregateValues![entry.property] = { fn: entry.fn, value };
 			});
+		} else if (!groups) {
+			total = (this.db.prepare(`SELECT count(*) AS n ${from}`).get(params) as { n: number }).n;
 		}
 
-		params.limit = limit;
-		params.offset = offset;
-		const rows = this.db
+		const fetchLimit = hasRollupSort || rollupAggregateEntries.length > 0 ? Math.max(total, limit) : limit;
+		const fetchOffset = hasRollupSort || rollupAggregateEntries.length > 0 ? 0 : offset;
+		params.limit = Math.min(fetchLimit, 5000);
+		params.offset = fetchOffset;
+		const rawRows = this.db
 			.prepare(
 				`SELECT r.id, r.created_at, r.updated_at,
 					(SELECT json_group_object(p.name, json(c.value))
@@ -618,30 +807,74 @@ export class CollectionStore {
 			)
 			.all(params) as Record<string, unknown>[];
 
+		let rowRecords: RowRecord[] = rawRows.map((r) => ({
+			id: r.id as string,
+			created_at: r.created_at as string,
+			updated_at: r.updated_at as string,
+			values: r.values_json ? (JSON.parse(r.values_json as string) as Record<string, unknown>) : {}
+		}));
+		this.enrichRows(properties, rowRecords, { includeContent: false });
+
+		if (rollupAggregateEntries.length > 0) {
+			for (const entry of rollupAggregateEntries) {
+				aggregateValues![entry.property] = { fn: entry.fn, value: computeMemoryAggregate(entry.fn, rowRecords, entry.prop.name) };
+			}
+		}
+
+		if (hasRollupSort) {
+			const groupKeyFn = groupProp ? (r: RowRecord) => groupKeyJs(groupProp!, r.values[groupProp!.name]) : null;
+			rowRecords.sort((a, b) => {
+				if (groupProp && groupKeyFn) {
+					const ka = groupKeyFn(a);
+					const kb = groupKeyFn(b);
+					if ((ka === null) !== (kb === null)) return ka === null ? 1 : -1;
+					if (ka !== kb) {
+						const cmp = compareScalar(ka, kb, groupProp.type);
+						if (cmp !== 0) return groupBy!.direction === 'desc' ? -cmp : cmp;
+					}
+				}
+				for (const s of sorts) {
+					const prop = byName.get(s.property.toLowerCase())!;
+					const va = a.values[prop.name];
+					const vb = b.values[prop.name];
+					const aEmpty = va === null || va === undefined;
+					const bEmpty = vb === null || vb === undefined;
+					if (aEmpty !== bEmpty) return aEmpty ? 1 : -1;
+					if (!aEmpty) {
+						const cmp = compareScalar(va, vb, prop.type);
+						if (cmp !== 0) return s.direction === 'desc' ? -cmp : cmp;
+					}
+				}
+				return 0;
+			});
+			rowRecords = rowRecords.slice(offset, offset + limit);
+		} else if (rollupAggregateEntries.length > 0) {
+			rowRecords = rowRecords.slice(offset, offset + limit);
+		}
+
 		return {
 			properties,
 			total,
-			rows: rows.map((r) => ({
-				id: r.id as string,
-				created_at: r.created_at as string,
-				updated_at: r.updated_at as string,
-				values: r.values_json ? (JSON.parse(r.values_json as string) as Record<string, unknown>) : {}
-			})),
+			rows: rowRecords,
 			groups,
 			aggregates: aggregateValues
 		};
 	}
 
-	createRow(collectionId: string, values: unknown, actor = 'unknown'): RowRecord {
+	createRow(collectionId: string, values: unknown, actor = 'unknown', content?: string): RowRecord {
 		const collection = this.get(collectionId);
 		const properties = this.properties(collectionId);
 		const parsed = this.values(properties, values);
+		const parsedContent = validateRowContent(content);
 		const id = randomUUID();
 		const at = nowIso();
 		const position = (this.db.prepare('SELECT coalesce(max(position), -1) + 1 AS n FROM "row" WHERE collection_id = ?').get(collectionId) as { n: number }).n;
 		this.transaction(() => {
 			this.db.prepare('INSERT INTO "row" (id, collection_id, created_at, updated_at, position) VALUES (?, ?, ?, ?, ?)').run(id, collectionId, at, at, position);
 			this.writeCells(id, properties, parsed);
+			if (parsedContent !== undefined && parsedContent.trim() !== '') {
+				this.db.prepare('INSERT INTO row_content (row_id, content, updated_at) VALUES (?, ?, ?)').run(id, parsedContent, at);
+			}
 			this.record(collectionId, id, actor, 'create', null, parsed);
 			this.db.prepare('UPDATE collection SET updated_at = ? WHERE id = ?').run(at, collectionId);
 		});
@@ -649,7 +882,7 @@ export class CollectionStore {
 		return this.getRow(collectionId, id, collection);
 	}
 
-	updateRow(collectionId: string, rowId: string, values: unknown, actor = 'unknown', baseUpdatedAt?: string): RowRecord {
+	updateRow(collectionId: string, rowId: string, values: unknown, actor = 'unknown', baseUpdatedAt?: string, content?: string): RowRecord {
 		const collection = this.get(collectionId);
 		const properties = this.properties(collectionId);
 		const current = this.getRow(collectionId, rowId, collection);
@@ -657,10 +890,22 @@ export class CollectionStore {
 			fail(409, 'conflict', 'The row changed since it was loaded', { current: current.updated_at });
 		}
 		const patch = this.values(properties, values, true);
+		const parsedContent = validateRowContent(content);
 		const next = { ...current.values, ...patch };
 		const at = nowIso();
 		this.transaction(() => {
 			this.writePatch(collectionId, rowId, properties, patch, at);
+			if (parsedContent !== undefined) {
+				if (parsedContent.trim() === '') {
+					this.db.prepare('DELETE FROM row_content WHERE row_id = ?').run(rowId);
+				} else {
+					this.db
+						.prepare(
+							'INSERT INTO row_content (row_id, content, updated_at) VALUES (?, ?, ?) ON CONFLICT(row_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at'
+						)
+						.run(rowId, parsedContent, at);
+				}
+			}
 			this.record(collectionId, rowId, actor, 'update', current.values, next);
 			this.db.prepare('UPDATE collection SET updated_at = ? WHERE id = ?').run(at, collectionId);
 		});
@@ -688,16 +933,19 @@ export class CollectionStore {
 			.prepare('SELECT p.name, c.value FROM cell c JOIN property p ON p.id = c.property_id WHERE c.row_id = ?')
 			.all(rowId) as { name: string; value: string }[];
 		for (const cell of cells) values[cell.name] = JSON.parse(cell.value);
-		void collection;
-		return { id: row.id as string, created_at: row.created_at as string, updated_at: row.updated_at as string, values };
+		const properties = collection?.properties ?? this.properties(collectionId);
+		const record: RowRecord = { id: row.id as string, created_at: row.created_at as string, updated_at: row.updated_at as string, values };
+		this.enrichRows(properties, [record], { includeContent: true });
+		return record;
 	}
 
 	/**
 	 * Every row of a collection, uncapped: `query()` keeps its 500-row limit for the UI, the
-	 * search index needs all of them. Same existence checks and ordering as the other reads.
+	 * search index and exports need all of them. Same existence checks and ordering as the other reads.
 	 */
-	allRows(collectionId: string): { properties: Property[]; rows: RowRecord[] } {
-		this.get(collectionId);
+	allRows(collectionId: string, opts: { includeContent?: boolean } = {}): { properties: Property[]; rows: RowRecord[] } {
+		const exists = this.db.prepare('SELECT 1 FROM collection WHERE id = ?').get(collectionId);
+		if (!exists) fail(404, 'not_found', `Collection "${collectionId}" does not exist`);
 		const properties = this.properties(collectionId);
 		const rows = this.db
 			.prepare(
@@ -708,15 +956,72 @@ export class CollectionStore {
 				 FROM "row" r WHERE r.collection_id = ? ORDER BY r.position, r.id`
 			)
 			.all(collectionId) as Record<string, unknown>[];
-		return {
-			properties,
-			rows: rows.map((r) => ({
-				id: r.id as string,
-				created_at: r.created_at as string,
-				updated_at: r.updated_at as string,
-				values: r.values_json ? (JSON.parse(r.values_json as string) as Record<string, unknown>) : {}
-			}))
-		};
+		const out: RowRecord[] = rows.map((r) => ({
+			id: r.id as string,
+			created_at: r.created_at as string,
+			updated_at: r.updated_at as string,
+			values: r.values_json ? (JSON.parse(r.values_json as string) as Record<string, unknown>) : {}
+		}));
+		this.enrichRows(properties, out, { includeContent: opts.includeContent ?? false });
+		return { properties, rows: out };
+	}
+
+	/** All rows in any collection that point to `rowId` through a `relation` property. */
+	rowBacklinks(collectionId: string, rowId: string): RowBacklink[] {
+		this.getRow(collectionId, rowId);
+		const relProps = this.db
+			.prepare(
+				`SELECT p.id AS prop_id, p.name AS prop_name, col.id AS col_id, col.name AS col_name
+				 FROM property p JOIN collection col ON col.id = p.collection_id
+				 WHERE p.type = 'relation' AND json_extract(p.config, '$.target_collection_id') = ?`
+			)
+			.all(collectionId) as { prop_id: string; prop_name: string; col_id: string; col_name: string }[];
+		const out: RowBacklink[] = [];
+		for (const rp of relProps) {
+			const matches = this.db
+				.prepare(
+					`SELECT r.id AS row_id,
+						(SELECT json_extract(tc.value, '$')
+						   FROM cell tc JOIN property tp ON tp.id = tc.property_id
+						  WHERE tc.row_id = r.id AND tp.type = 'title' LIMIT 1) AS title
+					 FROM cell c
+					 JOIN "row" r ON r.id = c.row_id
+					 WHERE c.property_id = ?
+					   AND EXISTS (SELECT 1 FROM json_each(c.value) WHERE value = ?)
+					 ORDER BY r.position, r.id`
+				)
+				.all(rp.prop_id, rowId) as { row_id: string; title: unknown }[];
+			for (const m of matches) {
+				out.push({
+					collection_id: rp.col_id,
+					collection_name: rp.col_name,
+					property_name: rp.prop_name,
+					row_id: m.row_id,
+					title: m.title !== null && m.title !== undefined && String(m.title).trim() ? String(m.title) : '(untitled)'
+				});
+			}
+		}
+		return out;
+	}
+
+	/** Lightweight `{id, title}[]` list for relation picker UIs. */
+	relationTargets(collectionId: string, limit = 500): { id: string; title: string }[] {
+		const exists = this.db.prepare('SELECT 1 FROM collection WHERE id = ?').get(collectionId);
+		if (!exists) fail(404, 'not_found', `Collection "${collectionId}" does not exist`);
+		const capped = Math.min(Math.max(1, Math.floor(limit)), 1000);
+		const rows = this.db
+			.prepare(
+				`SELECT r.id,
+					(SELECT json_extract(c.value, '$')
+					   FROM cell c JOIN property p ON p.id = c.property_id
+					  WHERE c.row_id = r.id AND p.type = 'title' LIMIT 1) AS title
+				 FROM "row" r WHERE r.collection_id = ? ORDER BY r.position, r.id LIMIT ?`
+			)
+			.all(collectionId, capped) as { id: string; title: unknown }[];
+		return rows.map((r) => ({
+			id: r.id,
+			title: r.title !== null && r.title !== undefined && String(r.title).trim() ? String(r.title) : '(untitled)'
+		}));
 	}
 
 	// ---- bulk edit and undo --------------------------------------------------------------
@@ -728,7 +1033,8 @@ export class CollectionStore {
 	 * all sharing a `batch_id`; `dryRun` reports `would_update` and writes nothing.
 	 */
 	bulkUpdate(collectionId: string, input: { rows: BulkTarget[]; values: unknown; actor?: string; dryRun?: boolean }): BulkResult {
-		this.get(collectionId);
+		const exists = this.db.prepare('SELECT 1 FROM collection WHERE id = ?').get(collectionId);
+		if (!exists) fail(404, 'not_found', `Collection "${collectionId}" does not exist`);
 		const properties = this.properties(collectionId);
 		const targets = parseBulkTargets(input.rows);
 		const patch = this.values(properties, input.values, true);
@@ -771,7 +1077,8 @@ export class CollectionStore {
 	 * the same way. `dryRun` reports `would_undo` and writes nothing.
 	 */
 	undoBatch(collectionId: string, batchId: string, actor = 'unknown', dryRun = false): UndoResult {
-		this.get(collectionId);
+		const exists = this.db.prepare('SELECT 1 FROM collection WHERE id = ?').get(collectionId);
+		if (!exists) fail(404, 'not_found', `Collection "${collectionId}" does not exist`);
 		const properties = this.properties(collectionId);
 		const source = asString(batchId, 'batch_id', 80);
 		const undoId = randomUUID();
@@ -864,6 +1171,8 @@ export class CollectionStore {
 			columns: r.columns ? (JSON.parse(r.columns as string) as string[]) : null,
 			group_by: r.group_by ? parseGroupBy(JSON.parse(r.group_by as string)) : null,
 			aggregates: r.aggregates ? (JSON.parse(r.aggregates as string) as Aggregates) : {},
+			layout: parseViewLayout(r.layout),
+			board_by: typeof r.board_by === 'string' && r.board_by ? r.board_by : null,
 			position: r.position as number
 		}));
 	}
@@ -878,6 +1187,8 @@ export class CollectionStore {
 			columns?: unknown;
 			group_by?: unknown;
 			aggregates?: unknown;
+			layout?: unknown;
+			board_by?: unknown;
 		}
 	): CollectionView {
 		this.get(collectionId);
@@ -887,10 +1198,13 @@ export class CollectionStore {
 		const columns = parseColumns(input.columns);
 		const groupBy = parseGroupBy(input.group_by);
 		const aggregates = parseAggregates(input.aggregates);
+		const layout = parseViewLayout(input.layout);
+		const boardBy = parseBoardBy(input.board_by);
 		// A saved view must group and aggregate over properties that exist and allow the chosen
 		// function; queries against it would 400 for every viewer otherwise.
 		const byName = new Map(this.properties(collectionId).map((p) => [p.name.toLowerCase(), p]));
 		if (groupBy && !byName.has(groupBy.property.toLowerCase())) fail(400, 'bad_group', `Unknown property "${groupBy.property}"`);
+		if (boardBy && !byName.has(boardBy.toLowerCase())) fail(400, 'bad_view', `Unknown board_by property "${boardBy}"`);
 		for (const [property, fn] of Object.entries(aggregates)) {
 			const prop = byName.get(property.toLowerCase());
 			if (!prop) fail(400, 'bad_aggregate', `Unknown property "${property}"`);
@@ -898,11 +1212,10 @@ export class CollectionStore {
 		}
 		const groupJson = groupBy ? JSON.stringify(groupBy) : null;
 		const aggregateJson = Object.keys(aggregates).length ? JSON.stringify(aggregates) : null;
-		const at = nowIso();
 		const existing = typeof input.id === 'string' ? this.views(collectionId).find((v) => v.id === input.id) : undefined;
 		if (existing) {
 			this.db
-				.prepare('UPDATE "view" SET name = ?, filters = ?, sorts = ?, columns = ?, group_by = ?, aggregates = ? WHERE id = ? AND collection_id = ?')
+				.prepare('UPDATE "view" SET name = ?, filters = ?, sorts = ?, columns = ?, group_by = ?, aggregates = ?, layout = ?, board_by = ? WHERE id = ? AND collection_id = ?')
 				.run(
 					name,
 					JSON.stringify(filters),
@@ -910,6 +1223,8 @@ export class CollectionStore {
 					columns ? JSON.stringify(columns) : null,
 					groupJson,
 					aggregateJson,
+					layout,
+					boardBy,
 					existing.id,
 					collectionId
 				);
@@ -919,9 +1234,8 @@ export class CollectionStore {
 		const id = randomUUID();
 		const position = (this.db.prepare('SELECT coalesce(max(position), -1) + 1 AS n FROM "view" WHERE collection_id = ?').get(collectionId) as { n: number }).n;
 		this.db
-			.prepare('INSERT INTO "view" (id, collection_id, name, filters, sorts, columns, group_by, aggregates, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-			.run(id, collectionId, name, JSON.stringify(filters), JSON.stringify(sorts), columns ? JSON.stringify(columns) : null, groupJson, aggregateJson, position);
-		void at;
+			.prepare('INSERT INTO "view" (id, collection_id, name, filters, sorts, columns, group_by, aggregates, layout, board_by, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+			.run(id, collectionId, name, JSON.stringify(filters), JSON.stringify(sorts), columns ? JSON.stringify(columns) : null, groupJson, aggregateJson, layout, boardBy, position);
 		this.notify(collectionId);
 		return this.views(collectionId).find((v) => v.id === id)!;
 	}
@@ -944,7 +1258,7 @@ export class CollectionStore {
 		};
 	}
 
-	private propertyInput(raw: unknown, position: number): { name: string; type: PropertyType; options: string[] | null; position: number } {
+	private propertyInput(raw: unknown, position: number): { name: string; type: PropertyType; options: string[] | null; rawConfig: unknown; position: number } {
 		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail(400, 'bad_request', 'property must be an object');
 		const p = raw as Record<string, unknown>;
 		const name = asString(p.name, 'property name', 80);
@@ -953,7 +1267,62 @@ export class CollectionStore {
 			fail(400, 'bad_request', `property type must be one of ${PROPERTY_TYPES.join(', ')}`);
 		}
 		const options = type === 'select' || type === 'multi_select' ? parseOptions(p.options) : null;
-		return { name, type: type as PropertyType, options, position };
+		return { name, type: type as PropertyType, options, rawConfig: p.config, position };
+	}
+
+	private assertNoConfig(type: PropertyType, raw: unknown): null {
+		if (raw !== undefined && raw !== null) fail(400, 'bad_request', `property type "${type}" does not accept config`);
+		return null;
+	}
+
+	private validateRelationConfig(raw: unknown, existingCols: Map<string, CollectionSummary>, selfId: string): RelationConfig {
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+			fail(400, 'bad_request', 'relation property requires config: { target_collection_id }');
+		}
+		const targetId = asString((raw as Record<string, unknown>).target_collection_id, 'config.target_collection_id', 80);
+		if (targetId !== selfId && !existingCols.has(targetId)) {
+			fail(400, 'bad_request', `Target collection "${targetId}" does not exist`);
+		}
+		return { target_collection_id: targetId };
+	}
+
+	private validateRollupConfig(
+		raw: unknown,
+		collectionProps: { name: string; type: PropertyType; config?: PropertyConfig | null }[],
+		existingCols: Map<string, CollectionSummary>,
+		selfId: string
+	): RollupConfig {
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+			fail(400, 'bad_request', 'rollup property requires config: { relation_property, fn, target_property? }');
+		}
+		const r = raw as Record<string, unknown>;
+		const relName = asString(r.relation_property, 'config.relation_property', 80);
+		const relProp = collectionProps.find((p) => p.name.toLowerCase() === relName.toLowerCase());
+		if (!relProp || relProp.type !== 'relation' || !relProp.config || !('target_collection_id' in relProp.config)) {
+			fail(400, 'bad_request', `rollup relation_property "${relName}" must name a relation property in this collection`);
+		}
+		if (typeof r.fn !== 'string' || !(ROLLUP_FNS as readonly string[]).includes(r.fn)) {
+			fail(400, 'bad_request', `rollup fn must be one of ${ROLLUP_FNS.join(', ')}`);
+		}
+		const fn = r.fn as RollupFn;
+		const targetColId = relProp.config.target_collection_id;
+		const targetProps = targetColId === selfId ? collectionProps : existingCols.get(targetColId)?.properties ?? [];
+		if (fn === 'count') {
+			const targetPropName = r.target_property ? asString(r.target_property, 'config.target_property', 80) : undefined;
+			if (targetPropName && !targetProps.some((p) => p.name.toLowerCase() === targetPropName.toLowerCase())) {
+				fail(400, 'bad_request', `rollup target_property "${targetPropName}" does not exist on target collection`);
+			}
+			return { relation_property: relProp.name, ...(targetPropName ? { target_property: targetPropName } : {}), fn };
+		}
+		const targetPropRaw = asString(r.target_property, 'config.target_property', 80);
+		const targetProp = targetProps.find((p) => p.name.toLowerCase() === targetPropRaw.toLowerCase());
+		if (!targetProp) {
+			fail(400, 'bad_request', `rollup target_property "${targetPropRaw}" does not exist on target collection`);
+		}
+		if ((fn === 'sum' || fn === 'average') && targetProp.type !== 'number') {
+			fail(400, 'bad_request', `rollup "${fn}" requires a numeric target_property, got "${targetProp.type}"`);
+		}
+		return { relation_property: relProp.name, target_property: targetProp.name, fn };
 	}
 
 	/** Validates and normalises a values object against the properties; `partial` allows a patch. */
@@ -968,9 +1337,13 @@ export class CollectionStore {
 		}
 		for (const prop of properties) {
 			const present = Object.prototype.hasOwnProperty.call(input, prop.name);
+			if (prop.type === 'rollup') {
+				if (present) fail(400, 'bad_value', `"${prop.name}" is a computed rollup property`);
+				continue;
+			}
 			if (!present) {
 				if (partial) continue;
-				out[prop.name] = prop.type === 'multi_select' ? [] : null;
+				out[prop.name] = prop.type === 'multi_select' || prop.type === 'relation' ? [] : null;
 				continue;
 			}
 			out[prop.name] = this.cellValue(prop, input[prop.name]);
@@ -980,11 +1353,26 @@ export class CollectionStore {
 
 	private cellValue(prop: Property, raw: unknown): unknown {
 		if (raw === undefined || raw === null || raw === '') {
-			if (prop.type === 'multi_select') return [];
+			if (prop.type === 'multi_select' || prop.type === 'relation') return [];
 			if (prop.type === 'checkbox') return false;
 			return null;
 		}
 		switch (prop.type) {
+			case 'relation': {
+				const list = Array.isArray(raw) ? raw : [raw];
+				const ids = [...new Set(list.map((v) => asString(v, prop.name, 80)))];
+				if (ids.length === 0) return [];
+				const targetColId = (prop.config as RelationConfig | null | undefined)?.target_collection_id;
+				if (!targetColId) fail(400, 'bad_value', `"${prop.name}" has no target collection configured`);
+				const placeholders = ids.map(() => '?').join(', ');
+				const found = this.db
+					.prepare(`SELECT id FROM "row" WHERE collection_id = ? AND id IN (${placeholders})`)
+					.all(targetColId, ...ids) as { id: string }[];
+				const foundSet = new Set(found.map((r) => r.id));
+				const missing = ids.find((id) => !foundSet.has(id));
+				if (missing) fail(400, 'bad_value', `"${prop.name}" references unknown row "${missing}"`);
+				return ids;
+			}
 			case 'number': {
 				const n = typeof raw === 'number' ? raw : Number(raw);
 				if (!Number.isFinite(n)) fail(400, 'bad_value', `"${prop.name}" must be a number`);
@@ -1023,6 +1411,127 @@ export class CollectionStore {
 			}
 			default:
 				return asString(raw, prop.name, 10_000);
+		}
+	}
+
+	/** Batch-enriches `has_content`/`content`, `resolved_relations`, and computed `rollup` values in minimal SQL roundtrips. */
+	private enrichRows(properties: Property[], rows: RowRecord[], opts: { includeContent: boolean }): void {
+		if (rows.length === 0) return;
+		const rowIds = rows.map((r) => r.id);
+		const contentById = new Map<string, string>();
+		for (let i = 0; i < rowIds.length; i += 400) {
+			const chunk = rowIds.slice(i, i + 400);
+			const ph = chunk.map(() => '?').join(', ');
+			const found = this.db.prepare(`SELECT row_id, content FROM row_content WHERE row_id IN (${ph})`).all(...chunk) as {
+				row_id: string;
+				content: string;
+			}[];
+			for (const entry of found) contentById.set(entry.row_id, entry.content);
+		}
+		for (const row of rows) {
+			const rawContent = contentById.get(row.id) ?? '';
+			row.has_content = rawContent.trim().length > 0;
+			if (opts.includeContent) row.content = rawContent;
+		}
+
+		const relProps = properties.filter((p) => p.type === 'relation' && p.config && 'target_collection_id' in p.config);
+		const rollupProps = properties.filter((p) => p.type === 'rollup' && p.config && 'relation_property' in p.config);
+		if (relProps.length === 0 && rollupProps.length === 0) return;
+
+		// Gather every target row id per target collection in one pass
+		const neededByTargetCol = new Map<string, Set<string>>();
+		const neededPropNamesByTargetCol = new Map<string, Set<string>>();
+		for (const rp of relProps) {
+			const targetColId = (rp.config as RelationConfig).target_collection_id;
+			let idSet = neededByTargetCol.get(targetColId);
+			if (!idSet) neededByTargetCol.set(targetColId, (idSet = new Set()));
+			for (const row of rows) {
+				const raw = row.values[rp.name];
+				if (Array.isArray(raw)) for (const id of raw) if (typeof id === 'string') idSet.add(id);
+			}
+		}
+		for (const ru of rollupProps) {
+			const cfg = ru.config as RollupConfig;
+			const rp = relProps.find((p) => p.name === cfg.relation_property);
+			if (!rp) continue;
+			const targetColId = (rp.config as RelationConfig).target_collection_id;
+			if (cfg.target_property) {
+				let propSet = neededPropNamesByTargetCol.get(targetColId);
+				if (!propSet) neededPropNamesByTargetCol.set(targetColId, (propSet = new Set()));
+				propSet.add(cfg.target_property);
+			}
+		}
+
+		const resolvedTargetRows = new Map<string, Map<string, { title: string; cells: Record<string, unknown> }>>();
+		for (const [targetColId, idSet] of neededByTargetCol) {
+			const map = new Map<string, { title: string; cells: Record<string, unknown> }>();
+			resolvedTargetRows.set(targetColId, map);
+			if (idSet.size === 0) continue;
+			const targetProps = this.properties(targetColId);
+			const titleProp = targetProps.find((p) => p.type === 'title');
+			const wantedNames = new Set(neededPropNamesByTargetCol.get(targetColId) ?? []);
+			if (titleProp) wantedNames.add(titleProp.name);
+			const wantedPropIds = targetProps.filter((p) => wantedNames.has(p.name)).map((p) => p.id);
+			const propNameById = new Map(targetProps.map((p) => [p.id, p.name]));
+			const ids = [...idSet];
+			for (let i = 0; i < ids.length; i += 400) {
+				const chunk = ids.slice(i, i + 400);
+				const rPh = chunk.map(() => '?').join(', ');
+				const existingTargets = this.db
+					.prepare(`SELECT id FROM "row" WHERE collection_id = ? AND id IN (${rPh})`)
+					.all(targetColId, ...chunk) as { id: string }[];
+				for (const t of existingTargets) map.set(t.id, { title: '(untitled)', cells: {} });
+				if (wantedPropIds.length > 0 && existingTargets.length > 0) {
+					const pPh = wantedPropIds.map(() => '?').join(', ');
+					const cellRows = this.db
+						.prepare(`SELECT row_id, property_id, value FROM cell WHERE row_id IN (${rPh}) AND property_id IN (${pPh})`)
+						.all(...chunk, ...wantedPropIds) as { row_id: string; property_id: string; value: string }[];
+					for (const c of cellRows) {
+						const entry = map.get(c.row_id);
+						if (!entry) continue;
+						const pName = propNameById.get(c.property_id);
+						if (!pName) continue;
+						const val = JSON.parse(c.value);
+						entry.cells[pName] = val;
+						if (titleProp && c.property_id === titleProp.id && typeof val === 'string' && val.trim()) {
+							entry.title = val.trim();
+						}
+					}
+				}
+			}
+		}
+
+		for (const row of rows) {
+			if (relProps.length > 0) {
+				const relOut: Record<string, ResolvedRelation[]> = {};
+				for (const rp of relProps) {
+					const targetColId = (rp.config as RelationConfig).target_collection_id;
+					const targetMap = resolvedTargetRows.get(targetColId);
+					const raw = row.values[rp.name];
+					const ids = Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : [];
+					relOut[rp.name] = ids
+						.filter((id) => targetMap?.has(id))
+						.map((id) => ({
+							id,
+							title: targetMap!.get(id)!.title,
+							collection_id: targetColId
+						}));
+				}
+				row.resolved_relations = relOut;
+			}
+			for (const ru of rollupProps) {
+				const cfg = ru.config as RollupConfig;
+				const rp = relProps.find((p) => p.name === cfg.relation_property);
+				if (!rp) {
+					row.values[ru.name] = null;
+					continue;
+				}
+				const targetColId = (rp.config as RelationConfig).target_collection_id;
+				const targetMap = resolvedTargetRows.get(targetColId);
+				const raw = row.values[rp.name];
+				const ids = Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string' && !!targetMap?.has(v)) : [];
+				row.values[ru.name] = computeRollup(cfg, ids, targetMap);
+			}
 		}
 	}
 
@@ -1098,7 +1607,7 @@ export class CollectionStore {
 		const exists = `SELECT 1 FROM cell c${index} WHERE ${cellMatch}`;
 		const jsonValue = `json_extract(c${index}.value, '$')`;
 		const filled = this.filledSql(`c${index}`);
-		const isArray = prop.type === 'multi_select';
+		const isArray = prop.type === 'multi_select' || prop.type === 'relation';
 		params[`${id}p`] = prop.id;
 
 		switch (filter.op) {
@@ -1258,6 +1767,73 @@ export class CollectionStore {
 			throw e;
 		}
 	}
+}
+
+function computeRollup(
+	cfg: RollupConfig,
+	ids: string[],
+	targetMap: Map<string, { title: string; cells: Record<string, unknown> }> | undefined
+): number | string | null {
+	if (cfg.fn === 'count') return ids.length;
+	const propName = cfg.target_property;
+	if (!propName || !targetMap) return null;
+	const vals: unknown[] = [];
+	for (const id of ids) {
+		const target = targetMap.get(id);
+		if (!target) continue;
+		const v = target.cells[propName];
+		if (v === null || v === undefined || v === '') continue;
+		vals.push(v);
+	}
+	if (cfg.fn === 'sum' || cfg.fn === 'average') {
+		const nums = vals.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+		if (cfg.fn === 'sum') return nums.reduce((a, b) => a + b, 0);
+		return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
+	}
+	if (vals.length === 0) return null;
+	const allNum = vals.every((v) => typeof v === 'number' && Number.isFinite(v));
+	if (allNum) {
+		const nums = vals as number[];
+		return cfg.fn === 'min' ? Math.min(...nums) : Math.max(...nums);
+	}
+	const strs = vals.map(String).sort((a, b) => a.localeCompare(b));
+	return cfg.fn === 'min' ? strs[0] : strs[strs.length - 1];
+}
+
+function computeMemoryAggregate(fn: AggregateFn, rows: RowRecord[], propName: string): number | string | null {
+	if (fn === 'count') return rows.length;
+	const vals = rows.map((r) => r.values[propName]).filter((v) => v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && v.length === 0));
+	if (fn === 'count_values') return vals.length;
+	if (fn === 'sum' || fn === 'average') {
+		const nums = vals.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+		if (fn === 'sum') return nums.reduce((a, b) => a + b, 0);
+		return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
+	}
+	if (vals.length === 0) return null;
+	const nums = vals.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+	if (nums.length === vals.length) {
+		return fn === 'min' ? Math.min(...nums) : Math.max(...nums);
+	}
+	const strs = vals.map(String).sort((a, b) => a.localeCompare(b));
+	return fn === 'min' ? strs[0] : strs[strs.length - 1];
+}
+
+function groupKeyJs(prop: Property, value: unknown): string | null {
+	if (value === null || value === undefined || value === '' || (Array.isArray(value) && value.length === 0)) return null;
+	if (prop.type === 'date') return String(value).slice(0, 10);
+	if (prop.type === 'checkbox') return value === true ? 'true' : 'false';
+	if (prop.type === 'multi_select') return JSON.stringify(value);
+	return String(value);
+}
+
+function compareScalar(a: unknown, b: unknown, type: PropertyType): number {
+	if (type === 'number' || type === 'rollup') {
+		const na = Number(a);
+		const nb = Number(b);
+		if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+	}
+	if (type === 'checkbox') return Number(Boolean(a)) - Number(Boolean(b));
+	return String(a).toLowerCase().localeCompare(String(b).toLowerCase());
 }
 
 /** Local default, deliberately outside the space: see the note at the top of this file. */
