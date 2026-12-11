@@ -2,13 +2,16 @@
 	import { BRAND, BRAND_TAGLINE } from '#lib/brand';
 	import Logo from '#lib/components/Logo.svelte';
 	import { afterNavigate } from '$app/navigation';
+	import { copyText } from '#lib/client/clipboard';
 	import { enhance, preload } from '#lib/client/diagrams';
 	import { markChanges } from '#lib/client/live';
-	import { toast } from '#lib/ui.svelte';
+	import { enhanceArticle } from '#lib/client/reader';
+	import { toggleFocusMode, toast, ui } from '#lib/ui.svelte';
 	import { tick } from 'svelte';
 
 	let { data } = $props();
 	let article: HTMLElement | undefined = $state();
+	let progress = $state(0);
 
 	// the knowledge base's start page wears the brand mark, like the landing page
 	const isHome = $derived(data.kind === 'page' && data.name === 'index');
@@ -17,15 +20,53 @@
 	let shown: { name: string; html: string | null } | null = null;
 	let clearTimer: ReturnType<typeof setTimeout>;
 
+	const dateFmt = new Intl.DateTimeFormat('en-GB', { year: 'numeric', month: 'short', day: 'numeric' });
+	function formatUpdated(ms: number): string {
+		if (!ms) return '';
+		return dateFmt.format(new Date(ms));
+	}
+
+	async function copyPageLink() {
+		if (data.kind !== 'page' || !data.view) return;
+		toast((await copyText(`[[${data.view.path}]]`)) ? 'Wikilink copied' : 'Copy failed: clipboard is blocked');
+	}
+
 	$effect(() => {
 		const name = data.name;
 		const html = data.view?.html ?? null;
-		if (article) enhance(article);
+		let stopReader: (() => void) | undefined;
+		if (article) {
+			enhance(article);
+			stopReader = enhanceArticle(article, (item) => (ui.lightbox = item));
+		}
 		const prev = shown;
 		shown = { name, html };
 		// only a reload of the page that is already open counts as a live change, not a navigation
-		if (!prev || prev.name !== name || prev.html === html) return;
-		void tick().then(() => announce(prev.html, html));
+		if (prev && prev.name === name && prev.html !== html) {
+			void tick().then(() => announce(prev.html, html));
+		}
+		return () => {
+			stopReader?.();
+		};
+	});
+
+	$effect(() => {
+		if (typeof window === 'undefined' || data.kind !== 'page') {
+			progress = 0;
+			return;
+		}
+		const update = () => {
+			const el = document.documentElement;
+			const max = el.scrollHeight - window.innerHeight;
+			progress = max > 40 ? Math.min(100, Math.max(0, Math.round((window.scrollY / max) * 100))) : 0;
+		};
+		window.addEventListener('scroll', update, { passive: true });
+		window.addEventListener('resize', update, { passive: true });
+		update();
+		return () => {
+			window.removeEventListener('scroll', update);
+			window.removeEventListener('resize', update);
+		};
 	});
 
 	function announce(oldHtml: string | null, newHtml: string | null) {
@@ -51,6 +92,9 @@
 <svelte:head><title>{data.name} · {BRAND}</title></svelte:head>
 
 {#if data.kind === 'page' && data.view}
+	{#if progress > 0}
+		<div class="read-progress" style="width: {progress}%" aria-hidden="true"></div>
+	{/if}
 	<article class="page" bind:this={article}>
 		{#if isHome}
 			<div class="page-brand">
@@ -62,6 +106,21 @@
 		{#if data.view.layer === 'working'}
 			<p class="layer-badge" role="note" aria-label="{data.layers.working} draft, not curated">{data.layers.working} draft, not curated</p>
 		{/if}
+		<div class="page-meta" aria-label="Page metadata">
+			<span class="meta-stat">{data.view.readingTimeMin} min read</span>
+			<span class="meta-sep" aria-hidden="true">·</span>
+			<span class="meta-stat">{data.view.wordCount} {data.view.wordCount === 1 ? 'word' : 'words'}</span>
+			{#if data.view.mtimeMs}
+				<span class="meta-sep" aria-hidden="true">·</span>
+				<span class="meta-stat">Updated {formatUpdated(data.view.mtimeMs)}</span>
+			{/if}
+			<span class="meta-spacer"></span>
+			<a class="meta-link" href="/history/{encodeURI(data.view.path)}">History ({data.view.historyCount})</a>
+			<button class="meta-btn" type="button" aria-pressed={ui.focusMode} onclick={() => toggleFocusMode()} title="Toggle Focus mode (f)">
+				{ui.focusMode ? 'Exit focus' : 'Focus'}
+			</button>
+			<button class="meta-btn" type="button" onclick={copyPageLink} title="Copy [[wikilink]]">Copy [[link]]</button>
+		</div>
 		<div class="md">{@html data.view.html}</div>
 		{#each data.view.tagLists as list (list.tag)}
 			<section class="tagged">
