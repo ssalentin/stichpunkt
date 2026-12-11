@@ -361,7 +361,13 @@ export class SpaceIndex {
 	search(
 		query: string,
 		limit = 30,
-		opts: { includeHidden?: boolean; includeWorking?: boolean; layerOf?: (path: string) => string; legacyMetaDamping?: boolean } = {}
+		opts: {
+			includeHidden?: boolean;
+			includeWorking?: boolean;
+			layerOf?: (path: string) => string;
+			legacyMetaDamping?: boolean;
+			sort?: 'relevance' | 'recent';
+		} = {}
 	): SearchResult {
 		if (!this.searchIndex) this.searchIndex = buildIndex([]);
 		return runSearch(this.searchIndex, query, { limit, ...opts, fuzzy: fuzzyFallback(fuzzyScore) });

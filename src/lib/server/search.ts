@@ -31,6 +31,8 @@ export interface SearchRowInput {
 	title: string;
 	/** one entry per non-empty cell; the property name gives the snippet its context */
 	fields: { property: string; text: string }[];
+	/** monotonic sequence within the index for deterministic tie-breaking */
+	seq?: number;
 	updatedMs: number;
 }
 
@@ -157,6 +159,8 @@ interface Section {
 	text: string;
 	/** stemmed tokens in reading order, for phrases and proximity */
 	tokens: string[];
+	/** O(1) lookup set over `tokens` (unstemmed-compound splits excluded, matching `tokens.includes`) */
+	tokenSet: Set<string>;
 	/** tokens per sentence, so a phrase cannot span a sentence break */
 	sentences: string[][];
 	/** stemmed token -> weighted term frequency */
@@ -182,6 +186,14 @@ export interface SearchIndex {
 	titles: string[][];
 	/** indexed collection rows, keyed by collection; a separate document set */
 	rowDocs: Map<string, SearchRowDoc[]>;
+	/** inverted posting list: stemmed term -> page indices in `byPage` */
+	pagePostings: Map<string, Set<number>>;
+	/** inverted posting list: stemmed term -> collectionId -> rowDocs */
+	rowPostings: Map<string, Map<string, SearchRowDoc[]>>;
+	/** memoized compound splits for the current corpus vocabulary */
+	compoundCache: Map<string, string[] | null>;
+	/** monotonic sequence assigned to row documents for deterministic tie-breaking */
+	nextRowSeq: number;
 	buildMs: number;
 }
 
@@ -203,6 +215,8 @@ export interface SearchRowDoc {
 	sentences: string[][];
 	tf: Map<string, number>;
 	len: number;
+	/** monotonic sequence within the index for deterministic tie-breaking */
+	seq?: number;
 	updatedMs: number;
 }
 
@@ -243,6 +257,20 @@ export function splitCompound(word: string, vocab: Map<string, number>, minPart 
 	return best ? (best as { parts: string[] }).parts : null;
 }
 
+function splitCompoundMemo(word: string, vocab: Map<string, number>, cache: Map<string, string[] | null>): string[] | null {
+	const cached = cache.get(word);
+	if (cached !== undefined) return cached;
+	const res = splitCompound(word, vocab);
+	cache.set(word, res);
+	return res;
+}
+
+function addPagePosting(postings: Map<string, Set<number>>, term: string, pageIdx: number): void {
+	let set = postings.get(term);
+	if (!set) postings.set(term, (set = new Set()));
+	set.add(pageIdx);
+}
+
 /** Builds the BM25 index in two passes: vocabulary first, then weighted postings. */
 export function buildIndex(pages: SearchPageInput[], now = Date.now()): SearchIndex {
 	const t0 = now;
@@ -250,6 +278,8 @@ export function buildIndex(pages: SearchPageInput[], now = Date.now()): SearchIn
 	const byPage: PageIndex['pages'] = [];
 	const vocab = new Map<string, number>();
 	const titles: string[][] = [];
+	const compoundCache = new Map<string, string[] | null>();
+	const pagePostings = new Map<string, Set<number>>();
 
 	// pass 1: vocabulary (folded, unstemmed) so compound splits test real words
 	for (const p of pages) {
@@ -264,7 +294,8 @@ export function buildIndex(pages: SearchPageInput[], now = Date.now()): SearchIn
 	}
 
 	// pass 2: postings; compounds also contribute their parts, at a lower weight
-	for (const p of pages) {
+	for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
+		const p = pages[pageIdx];
 		const sectionIds: number[] = [];
 		const rawSections = p.sections.length ? p.sections : [{ heading: '', slug: '', text: p.text }];
 		for (const s of rawSections) {
@@ -278,29 +309,73 @@ export function buildIndex(pages: SearchPageInput[], now = Date.now()): SearchIn
 			for (let i = 0; i < tokens.length; i++) {
 				const t = tokens[i];
 				tf.set(t, (tf.get(t) ?? 0) + 1);
-				const parts = splitCompound(surface[i], vocab);
+				const parts = splitCompoundMemo(surface[i], vocab, compoundCache);
 				if (parts) for (const part of parts) tf.set(stem(part), (tf.get(stem(part)) ?? 0) + 0.5);
 			}
+			for (const t of tf.keys()) addPagePosting(pagePostings, t, pageIdx);
 			sectionIds.push(sections.length);
-			sections.push({ path: p.path, heading: s.heading, slug: s.slug, text: s.text, tokens, sentences, tf, len: Math.max(tokens.length, 1) });
+			sections.push({ path: p.path, heading: s.heading, slug: s.slug, text: s.text, tokens, tokenSet: new Set(tokens), sentences, tf, len: Math.max(tokens.length, 1) });
 		}
-		titles.push(p.title ? tokenize(p.title) : []);
+		const titleTerms = p.title ? tokenize(p.title) : [];
+		const tagTerms = p.tags.flatMap(tokenize);
+		const pathTerms = tokenize(p.path.replace(/\//g, ' '));
+		for (const t of titleTerms) addPagePosting(pagePostings, t, pageIdx);
+		for (const t of tagTerms) addPagePosting(pagePostings, t, pageIdx);
+		for (const t of pathTerms) addPagePosting(pagePostings, t, pageIdx);
+		titles.push(titleTerms);
 		byPage.push({
 			page: p,
 			sections: sectionIds,
-			titleTerms: p.title ? tokenize(p.title) : [],
-			tagTerms: p.tags.flatMap(tokenize),
-			pathTerms: tokenize(p.path.replace(/\//g, ' '))
+			titleTerms,
+			tagTerms,
+			pathTerms
 		});
 	}
 
 	const df = new Map<string, number>();
 	for (const s of sections) for (const t of s.tf.keys()) df.set(t, (df.get(t) ?? 0) + 1);
 	const avgLen = sections.reduce((n, s) => n + s.len, 0) / Math.max(sections.length, 1);
-	return { sections, byPage, pages, df, vocab, avgLen, titles, rowDocs: new Map(), buildMs: Date.now() - t0 };
+	return {
+		sections,
+		byPage,
+		pages,
+		df,
+		vocab,
+		avgLen,
+		titles,
+		rowDocs: new Map(),
+		pagePostings,
+		rowPostings: new Map(),
+		compoundCache,
+		nextRowSeq: 0,
+		buildMs: Date.now() - t0
+	};
 }
 
 // ---- rows ------------------------------------------------------------------------
+
+function rowTermsOf(doc: SearchRowDoc): Set<string> {
+	const terms = new Set<string>();
+	for (const t of doc.tf.keys()) terms.add(t);
+	for (const t of doc.titleTerms) terms.add(t);
+	for (const t of doc.collectionTerms) terms.add(t);
+	return terms;
+}
+
+function removeRowPostings(index: SearchIndex, collectionId: string, oldDocs: SearchRowDoc[] | undefined): void {
+	if (!oldDocs?.length) return;
+	const seen = new Set<string>();
+	for (const doc of oldDocs) {
+		for (const t of rowTermsOf(doc)) {
+			if (seen.has(t)) continue;
+			seen.add(t);
+			const colMap = index.rowPostings.get(t);
+			if (!colMap) continue;
+			colMap.delete(collectionId);
+			if (colMap.size === 0) index.rowPostings.delete(t);
+		}
+	}
+}
 
 /**
  * Replaces the row documents of one collection (`null` removes it). The write is delete-then-insert
@@ -309,14 +384,28 @@ export function buildIndex(pages: SearchPageInput[], now = Date.now()): SearchIn
  */
 export function indexRows(index: SearchIndex, collectionId: string, rows: SearchRowInput[] | null): void {
 	if (typeof collectionId !== 'string' || !collectionId) throw new Error('indexRows: collectionId must be a non-empty string');
+	const prev = index.rowDocs.get(collectionId);
 	if (rows === null) {
+		removeRowPostings(index, collectionId, prev);
 		index.rowDocs.delete(collectionId);
 		return;
 	}
 	if (!Array.isArray(rows)) throw new Error(`indexRows: rows of "${collectionId}" must be an array or null`);
+	removeRowPostings(index, collectionId, prev);
 	const docs = rows.map((row) => rowDocOf(index, collectionId, row));
 	index.rowDocs.delete(collectionId); // delete-then-insert keeps the Map order deterministic
-	if (docs.length) index.rowDocs.set(collectionId, docs);
+	if (docs.length) {
+		index.rowDocs.set(collectionId, docs);
+		for (const doc of docs) {
+			for (const t of rowTermsOf(doc)) {
+				let colMap = index.rowPostings.get(t);
+				if (!colMap) index.rowPostings.set(t, (colMap = new Map()));
+				let list = colMap.get(collectionId);
+				if (!list) colMap.set(collectionId, (list = []));
+				list.push(doc);
+			}
+		}
+	}
 }
 
 /** Builds one guest document: body of `property: value` lines, compounds at half weight like pages. */
@@ -343,7 +432,7 @@ function rowDocOf(index: SearchIndex, collectionId: string, row: SearchRowInput)
 	const tf = new Map<string, number>();
 	for (let i = 0; i < tokens.length; i++) {
 		tf.set(tokens[i], (tf.get(tokens[i]) ?? 0) + 1);
-		const parts = splitCompound(surface[i], index.vocab);
+		const parts = splitCompoundMemo(surface[i], index.vocab, index.compoundCache);
 		if (parts) for (const part of parts) tf.set(stem(part), (tf.get(stem(part)) ?? 0) + 0.5);
 	}
 	const updatedMs = Number(row.updatedMs);
@@ -360,6 +449,7 @@ function rowDocOf(index: SearchIndex, collectionId: string, row: SearchRowInput)
 		sentences: body.split('\n').map((line) => tokenize(line)).filter((t) => t.length),
 		tf,
 		len: Math.max(tokens.length, 1),
+		seq: index.nextRowSeq++,
 		updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0
 	};
 }
@@ -384,82 +474,102 @@ export interface RowScored {
  * match at FIELD_WEIGHT.title, collection-name match at FIELD_WEIGHT.path, and coverage and phrase
  * handling as in rank(). The corpus statistics are read, never written.
  */
-export function rankRows(index: SearchIndex, concepts: Concept[], phrases: string[][]): RowScored[] {
-	const out: RowScored[] = [];
-	const phraseIdf = phrases.map((p) => p.reduce((n, t) => n + idf(index, t), 0));
-	for (const docs of index.rowDocs.values()) {
-		for (const doc of docs) {
-			let score = 0;
-			let covered = 0;
-			let phraseOk = true;
-			const propertyHits = new Map<string, number>();
-			const highlight = new Set<string>();
-
-			for (const concept of concepts) {
-				const partIdf = concept.parts.map((t) => idf(index, t));
-				const partBest = concept.parts.map(() => 0);
-				let total = 0;
-				for (let i = 0; i < concept.parts.length; i++) {
-					const tf = doc.tf.get(concept.parts[i]);
-					if (!tf) continue;
-					const sc = bm25(tf, doc.len, index.avgLen, partIdf[i]);
-					total += sc;
-					if (sc > partBest[i]) partBest[i] = sc;
-				}
-				// the parts of a compound may sit in different cells; together they beat one mention
-				let best = total;
-				if (concept.parts.length > 1) best = Math.max(best, 1.05 * partBest.reduce((a, b) => a + b, 0));
-				const inTitle = intersects(doc.titleTerms, concept.parts);
-				const inCollection = intersects(doc.collectionTerms, concept.parts);
-				let fieldScore = 0;
-				if (inTitle) fieldScore += FIELD_WEIGHT.title * avgIdf(partIdf);
-				if (inCollection) fieldScore += FIELD_WEIGHT.path * avgIdf(partIdf);
-				if (!(best > 0 || inTitle || inCollection)) continue;
-				covered++;
-				const partsHit = concept.parts.filter((part) => doc.titleTerms.includes(part) || doc.collectionTerms.includes(part) || doc.tf.has(part)).length;
-				const partFactor = concept.parts.length > 1 ? 1 + 0.6 * (partsHit - 1) : 1;
-				score += (best + fieldScore) * partFactor;
-				for (const part of concept.parts) if (index.df.has(part)) highlight.add(part);
-				for (const surface of concept.surface) highlight.add(surface);
-				for (const field of doc.fieldTerms) {
-					if (concept.parts.some((part) => field.tokens.has(part))) {
-						propertyHits.set(field.property, (propertyHits.get(field.property) ?? 0) + 1);
-					}
-				}
-			}
-
-			// quoted phrases must occur verbatim in the title or one field line
-			for (let i = 0; i < phrases.length; i++) {
-				const phrase = phrases[i];
-				const inTitle = containsSequence(doc.titleTerms, phrase);
-				const inBody = doc.sentences.some((sent) => containsSequence(sent, phrase));
-				if (!inTitle && !inBody) {
-					phraseOk = false;
-					break;
-				}
-				score += 6 + phraseIdf[i] * 1.5;
-				for (const t of phrase) highlight.add(t);
-			}
-			if (!phraseOk) continue; // quoted phrases are not negotiable
-			if (!concepts.length && !phrases.length) continue;
-			if (covered === 0 && !phrases.length) continue;
-
-			const need = Math.max(concepts.length, 1);
-			const coverage = covered / need;
-			score *= 0.5 + 0.5 * coverage;
-
-			let property = '';
-			let bestCount = 0;
-			for (const [name, n] of propertyHits) {
-				if (n > bestCount) {
-					bestCount = n;
-					property = name;
-				}
-			}
-			out.push({ doc, score, covered, phrasesOk: true, property, highlight });
+export function rankRows(
+	index: SearchIndex,
+	concepts: Concept[],
+	phrases: string[][],
+	dbFilters: string[] = []
+): RowScored[] {
+	if (!concepts.length && !phrases.length) return [];
+	const candidates = new Set<SearchRowDoc>();
+	const seedTerms = concepts.length ? concepts.flatMap((c) => c.parts) : phrases[0] ?? [];
+	for (const term of seedTerms) {
+		const colMap = index.rowPostings.get(term);
+		if (!colMap) continue;
+		for (const docs of colMap.values()) {
+			for (const doc of docs) candidates.add(doc);
 		}
 	}
-	return out.sort((a, b) => b.score - a.score || b.doc.updatedMs - a.doc.updatedMs);
+	if (!candidates.size) return [];
+	const out: RowScored[] = [];
+	const phraseIdf = phrases.map((p) => p.reduce((n, t) => n + idf(index, t), 0));
+	const matchDb = dbFilters.length
+		? (doc: SearchRowDoc) => {
+				const name = doc.collectionName.toLowerCase();
+				return dbFilters.every((f) => name.includes(f));
+			}
+		: null;
+	for (const doc of candidates) {
+		if (matchDb && !matchDb(doc)) continue;
+		let score = 0;
+		let covered = 0;
+		let phraseOk = true;
+		const propertyHits = new Map<string, number>();
+		const highlight = new Set<string>();
+
+		for (const concept of concepts) {
+			const partIdf = concept.parts.map((t) => idf(index, t));
+			const partBest = concept.parts.map(() => 0);
+			let total = 0;
+			for (let i = 0; i < concept.parts.length; i++) {
+				const tf = doc.tf.get(concept.parts[i]);
+				if (!tf) continue;
+				const sc = bm25(tf, doc.len, index.avgLen, partIdf[i]);
+				total += sc;
+				if (sc > partBest[i]) partBest[i] = sc;
+			}
+			// the parts of a compound may sit in different cells; together they beat one mention
+			let best = total;
+			if (concept.parts.length > 1) best = Math.max(best, 1.05 * partBest.reduce((a, b) => a + b, 0));
+			const inTitle = intersects(doc.titleTerms, concept.parts);
+			const inCollection = intersects(doc.collectionTerms, concept.parts);
+			let fieldScore = 0;
+			if (inTitle) fieldScore += FIELD_WEIGHT.title * avgIdf(partIdf);
+			if (inCollection) fieldScore += FIELD_WEIGHT.path * avgIdf(partIdf);
+			if (!(best > 0 || inTitle || inCollection)) continue;
+			covered++;
+			const partsHit = concept.parts.filter((part) => doc.titleTerms.includes(part) || doc.collectionTerms.includes(part) || doc.tf.has(part)).length;
+			const partFactor = concept.parts.length > 1 ? 1 + 0.6 * (partsHit - 1) : 1;
+			score += (best + fieldScore) * partFactor;
+			for (const part of concept.parts) if (index.df.has(part)) highlight.add(part);
+			for (const surface of concept.surface) highlight.add(surface);
+			for (const field of doc.fieldTerms) {
+				if (concept.parts.some((part) => field.tokens.has(part))) {
+					propertyHits.set(field.property, (propertyHits.get(field.property) ?? 0) + 1);
+				}
+			}
+		}
+
+		// quoted phrases must occur verbatim in the title or one field line
+		for (let i = 0; i < phrases.length; i++) {
+			const phrase = phrases[i];
+			const inTitle = containsSequence(doc.titleTerms, phrase);
+			const inBody = doc.sentences.some((sent) => containsSequence(sent, phrase));
+			if (!inTitle && !inBody) {
+				phraseOk = false;
+				break;
+			}
+			score += 6 + phraseIdf[i] * 1.5;
+			for (const t of phrase) highlight.add(t);
+		}
+		if (!phraseOk) continue; // quoted phrases are not negotiable
+		if (covered === 0 && !phrases.length) continue;
+
+		const need = Math.max(concepts.length, 1);
+		const coverage = covered / need;
+		score *= 0.5 + 0.5 * coverage;
+
+		let property = '';
+		let bestCount = 0;
+		for (const [name, n] of propertyHits) {
+			if (n > bestCount) {
+				bestCount = n;
+				property = name;
+			}
+		}
+		out.push({ doc, score, covered, phrasesOk: true, property, highlight });
+	}
+	return out.sort((a, b) => b.score - a.score || b.doc.updatedMs - a.doc.updatedMs || (a.doc.seq ?? 0) - (b.doc.seq ?? 0));
 }
 
 // ---- query ----------------------------------------------------------------------------
@@ -471,12 +581,32 @@ export interface ParsedQuery {
 	phrases: string[];
 }
 
+export interface ExtendedParsedQuery extends ParsedQuery {
+	excludeTags: string[];
+	excludeFolders: string[];
+	typeFilter: 'page' | 'row' | null;
+	dbFilters: string[];
+}
+
 /** Splits a query into terms, "quoted phrases" and `#tag` / `in:folder` filters. */
 export function parseQuery(q: string): ParsedQuery {
+	const { terms, tags, folders, phrases } = parseSearchQuery(q);
+	return { terms, tags, folders, phrases };
+}
+
+const EXCLUDE_TAG_RE = /^-(?:#|tag:)([\p{L}_][\p{L}\p{N}_\-/]*)$/u;
+const BARE_EXCLUDE_TAG_RE = /^-([\p{L}_][\p{L}\p{N}_\-/]*)$/u;
+
+/** Full query parser supporting exclusions (-#tag, -tag, -in:folder) and scope filters (type:, db:). */
+export function parseSearchQuery(q: string): ExtendedParsedQuery {
 	const terms: string[] = [];
 	const tags: string[] = [];
 	const folders: string[] = [];
 	const phrases: string[] = [];
+	const excludeTags: string[] = [];
+	const excludeFolders: string[] = [];
+	let typeFilter: 'page' | 'row' | null = null;
+	const dbFilters: string[] = [];
 	for (const m of q.matchAll(/"([^"]+)"|(\S+)/g)) {
 		if (m[1] !== undefined) {
 			phrases.push(m[1]);
@@ -485,9 +615,17 @@ export function parseQuery(q: string): ParsedQuery {
 		const raw = m[2].toLowerCase();
 		if (raw.startsWith('#') && raw.length > 1) tags.push(raw.slice(1));
 		else if (raw.startsWith('in:') && raw.length > 3) folders.push(raw.slice(3).replace(/\/+$/, ''));
-		else terms.push(raw);
+		else if (raw.startsWith('-in:') && raw.length > 4) excludeFolders.push(raw.slice(4).replace(/\/+$/, ''));
+		else if (raw === 'type:page' || raw === 'type:pages') typeFilter = 'page';
+		else if (raw === 'type:row' || raw === 'type:rows') typeFilter = 'row';
+		else if (raw.startsWith('db:') && raw.length > 3) dbFilters.push(raw.slice(3));
+		else {
+			const ex = EXCLUDE_TAG_RE.exec(raw) ?? BARE_EXCLUDE_TAG_RE.exec(raw);
+			if (ex) excludeTags.push(ex[1]);
+			else terms.push(raw);
+		}
 	}
-	return { terms, tags, folders, phrases };
+	return { terms, tags, folders, phrases, excludeTags, excludeFolders, typeFilter, dbFilters };
 }
 
 /** One meaning in the query: a word, or a compound that may match by its parts. */
@@ -497,11 +635,11 @@ export interface Concept {
 	weight: number;
 }
 
-function conceptsOf(term: string, vocab: Map<string, number>): Concept {
+function conceptsOf(term: string, vocab: Map<string, number>, cache: Map<string, string[] | null>): Concept {
 	const folded = fold(term);
 	const stemmed = stem(folded);
 	if (vocab.has(stemmed)) return { parts: [stemmed], surface: [term], weight: 1 };
-	const parts = splitCompound(folded, vocab);
+	const parts = splitCompoundMemo(folded, vocab, cache);
 	if (parts) {
 		const p = parts.map(stem);
 		return { parts: p, surface: parts, weight: 0.85 + 0.15 * p.length };
@@ -542,7 +680,7 @@ function bm25(tf: number, len: number, avgLen: number, termIdf: number): number 
 }
 
 /**
- * Runs the ranking over the index. Filters (#tag, in:folder) are applied before
+ * Runs the ranking over the index. Filters (#tag, in:folder, exclusions, scope) are applied before
  * scoring; quoted phrases must occur verbatim. When all terms together match
  * fewer than three pages, the ranking falls back to any term with a coverage
  * penalty, and finally to fuzzy title matching.
@@ -560,31 +698,47 @@ export function runSearch(
 		/** before any layer is configured, keep the historical Intern/ helper dampening */
 		legacyMetaDamping?: boolean;
 		fuzzy?: (needle: string, page: SearchPageInput) => number;
+		sort?: 'relevance' | 'recent';
 		now?: number;
 	} = {}
 ): SearchResult {
 	const limit = opts.limit ?? 30;
 	const layerOf = opts.layerOf ?? (() => 'reading');
-	const parsed = parseQuery(query);
+	const parsed = parseSearchQuery(query);
 	const filters = { tags: parsed.tags, folders: parsed.folders };
 	const empty: SearchResult = { query, terms: [], filters, total: 0, rows: 0, results: [], per_page: [], facets: { folders: [], tags: [] }, mode: 'and' };
-	if (!parsed.terms.length && !parsed.phrases.length && !parsed.tags.length && !parsed.folders.length) return empty;
+	const hasAnyFilter =
+		parsed.terms.length ||
+		parsed.phrases.length ||
+		parsed.tags.length ||
+		parsed.folders.length ||
+		parsed.excludeTags.length ||
+		parsed.excludeFolders.length ||
+		parsed.dbFilters.length;
+	if (!hasAnyFilter) return empty;
 
-	const visible = index.byPage.filter((p) => (!p.page.hidden || opts.includeHidden) && (opts.includeWorking || layerOf(p.page.path) !== 'working'));
-	const allowed = visible.filter((p) => {
+	const matchesPageFilters = (p: PageIndex['pages'][number]) => {
+		if (p.page.hidden && !opts.includeHidden) return false;
+		if (!opts.includeWorking && layerOf(p.page.path) === 'working') return false;
 		const lowPath = p.page.path.toLowerCase();
-		if (parsed.folders.length && !parsed.folders.every((f) => lowPath.startsWith(f.toLowerCase() + '/'))) return false;
+		if (parsed.folders.length && !parsed.folders.every((f) => lowPath.startsWith(f + '/'))) return false;
+		if (parsed.excludeFolders.length && parsed.excludeFolders.some((f) => lowPath === f || lowPath.startsWith(f + '/'))) return false;
 		if (parsed.tags.length && !parsed.tags.every((t) => p.page.tags.some((x) => x.toLowerCase() === t || x.toLowerCase().startsWith(t + '/')))) return false;
+		if (parsed.excludeTags.length && parsed.excludeTags.some((t) => p.page.tags.some((x) => x.toLowerCase() === t || x.toLowerCase().startsWith(t + '/')))) return false;
 		return true;
-	});
+	};
+	let cachedAllowed: PageIndex['pages'] | null = null;
+	const getAllowed = () => (cachedAllowed ??= index.byPage.filter(matchesPageFilters));
 
 	// split query words like documents are split ("quokka-marker" -> quokka + marker)
-	const concepts = queryTerms(parsed.terms.flatMap((t) => words(t))).map((t) => conceptsOf(t, index.vocab));
+	const concepts = queryTerms(parsed.terms.flatMap((t) => words(t))).map((t) => conceptsOf(t, index.vocab, index.compoundCache));
 	const phrases = parsed.phrases.map((p) => tokenize(p)).filter((p) => p.length);
 	// highlight the words the reader typed, and the compounds' parts
 	const surfaceTerms = parsed.terms.length ? parsed.terms : parsed.phrases;
 	if (!concepts.length && !phrases.length) {
+		if (parsed.typeFilter === 'row' || parsed.dbFilters.length) return empty;
 		// filter-only query: newest matching pages first
+		const allowed = getAllowed();
 		const hits = allowed
 			.sort((a, b) => b.page.mtimeMs - a.page.mtimeMs)
 			.slice(0, limit)
@@ -592,22 +746,62 @@ export function runSearch(
 		return finish(empty, hits, allowed, query, surfaceTerms, 'and', index, concepts, phrases, layerOf);
 	}
 
-	// phrases are mandatory; everything else is ranked with a coverage penalty, so
-	// pages matching all words still win over pages matching only some of them
-	const scored = dampMeta(rank(index, allowed, concepts, phrases), layerOf, !!opts.legacyMetaDamping);
+	const skipPages = parsed.typeFilter === 'row' || (parsed.dbFilters.length > 0 && parsed.typeFilter !== 'page');
+	const skipRows =
+		parsed.typeFilter === 'page' ||
+		parsed.tags.length > 0 ||
+		parsed.folders.length > 0 ||
+		parsed.excludeTags.length > 0 ||
+		parsed.excludeFolders.length > 0;
+
+	let scored: Scored[] = [];
+	if (!skipPages) {
+		// gather only candidate page indices from inverted posting lists
+		const candidateIdxSet = new Set<number>();
+		if (concepts.length) {
+			for (const concept of concepts) {
+				for (const part of concept.parts) {
+					const set = index.pagePostings.get(part);
+					if (set) for (const idx of set) candidateIdxSet.add(idx);
+				}
+			}
+		} else if (phrases.length) {
+			// phrase-only query (all words outside quotes were stopwords or absent): seed from the rarest token in phrase 0
+			let bestSet: Set<number> | undefined;
+			for (const t of phrases[0]) {
+				const set = index.pagePostings.get(t);
+				if (!set) {
+					bestSet = undefined;
+					break;
+				}
+				if (!bestSet || set.size < bestSet.size) bestSet = set;
+			}
+			if (bestSet) for (const idx of bestSet) candidateIdxSet.add(idx);
+		}
+		if (candidateIdxSet.size) {
+			const sortedIdx = [...candidateIdxSet].sort((a, b) => a - b);
+			const candidatePages: PageIndex['pages'] = [];
+			for (const idx of sortedIdx) {
+				const p = index.byPage[idx];
+				if (matchesPageFilters(p)) candidatePages.push(p);
+			}
+			scored = dampMeta(rank(index, candidatePages, concepts, phrases), layerOf, !!opts.legacyMetaDamping);
+		}
+	}
+
 	// rows join the same list as guests on the page scale; #tag and in: are page-scoped, so they exclude rows
-	const rowScored = parsed.tags.length || parsed.folders.length ? [] : rankRows(index, concepts, phrases);
-	const merged = mergeRanked(scored, rowScored);
+	const rowScored = skipRows ? [] : rankRows(index, concepts, phrases, parsed.dbFilters);
+	const merged = mergeRanked(scored, rowScored, opts.sort ?? 'relevance');
 	let mode: SearchResult['mode'] = 'or';
 	const top = merged[0];
 	if (top && top.covered === concepts.length && (!top.page || top.page.phrasesOk)) mode = 'and';
 	let matched = scored.map((s) => s.page);
 	let hits = merged.slice(0, limit).map((m) => (m.page ? hitOf(m.page.page, index, m.page.score, m.page.section, m.page.highlight, layerOf) : rowHitOf(m.row!)));
 
-	if (!hits.length && surfaceTerms.length && opts.fuzzy) {
+	if (!hits.length && surfaceTerms.length && opts.fuzzy && !skipPages) {
 		mode = 'fuzzy';
 		const needle = surfaceTerms.join(' ');
-		const candidates = allowed
+		const candidates = getAllowed()
 			.map((p) => ({ p, score: Math.max(opts.fuzzy!(needle, p.page), opts.fuzzy!(needle, { ...p.page, title: p.page.path })) }))
 			.filter((c) => c.score >= 0)
 			.sort((a, b) => b.score - a.score)
@@ -632,12 +826,15 @@ interface Merged {
 	row?: RowScored;
 }
 
-/** One ranked list over pages and rows: score first, pages win ties, then recency. */
-function mergeRanked(scored: Scored[], rows: RowScored[]): Merged[] {
+/** One ranked list over pages and rows: relevance (score first, pages win ties, then recency) or recent first. */
+function mergeRanked(scored: Scored[], rows: RowScored[], sort: 'relevance' | 'recent' = 'relevance'): Merged[] {
 	const all: Merged[] = [
 		...scored.map((s): Merged => ({ score: s.score, covered: s.covered, stamp: s.page.page.mtimeMs, page: s })),
 		...rows.map((r): Merged => ({ score: r.score, covered: r.covered, stamp: r.doc.updatedMs, row: r }))
 	];
+	if (sort === 'recent') {
+		return all.sort((a, b) => b.stamp - a.stamp || b.score - a.score || (a.page === b.page ? 0 : a.page ? -1 : 1));
+	}
 	return all.sort((a, b) => b.score - a.score || (a.page === b.page ? 0 : a.page ? -1 : 1) || b.stamp - a.stamp);
 }
 
@@ -699,8 +896,8 @@ function rank(index: SearchIndex, pages: PageIndex['pages'], concepts: Concept[]
 			if (inPath) fieldScore += FIELD_WEIGHT.path * avgIdf(partIdf);
 			let inHeading = false;
 			for (const sid of p.sections) {
-				const head = index.sections[sid].tokens;
-				if (intersects(head, concept.parts)) {
+				const tokenSet = index.sections[sid].tokenSet;
+				if (concept.parts.some((part) => tokenSet.has(part))) {
 					fieldScore += FIELD_WEIGHT.heading * avgIdf(partIdf);
 					inHeading = true;
 					break;
@@ -907,15 +1104,18 @@ function finish(
 			.map(([name, count]) => ({ name, count }));
 	// How many sections of each matching page carry a query term or phrase. Pages are
 	// unique in `results`, so this is the useful per-page count for the UI.
-	const wanted = new Set([...concepts.flatMap((c) => c.parts), ...phrases.flat()]);
+	const wanted = [...new Set([...concepts.flatMap((c) => c.parts), ...phrases.flat()])];
 	const per_page = all
 		.map((p) => ({
 			path: p.page.path,
 			layer: layerOf(p.page.path),
-			count: Math.max(1, p.sections.filter((sid) => {
-				const section = index.sections[sid];
-				return section && [...section.tf.keys()].some((term) => wanted.has(term));
-			}).length)
+			count: Math.max(
+				1,
+				p.sections.filter((sid) => {
+					const section = index.sections[sid];
+					return section && wanted.some((term) => section.tf.has(term));
+				}).length
+			)
 		}))
 		.filter((entry) => entry.count > 0)
 		.sort((a, b) => b.count - a.count || a.path.localeCompare(b.path));
