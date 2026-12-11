@@ -1,11 +1,12 @@
 # Collections (SQLite databases)
 
 A collection is a typed, relational table next to the notes. It is not a Markdown table and not a
-view over page frontmatter: rows, properties, cells and saved views live in SQLite. The app renders
+view over page frontmatter: rows, properties, cells, rich row notes and saved views live in SQLite. The app renders
 them at `/databases`, and agents work with them over the REST API under `/api/v1/databases` and the
-matching MCP tools (`list_collections`, `get_collection`, `query_collection_rows`,
-`create_collection_row`, `update_collection_row`, `delete_collection_row`, `save_collection_view`,
-`bulk_update_collection_rows`, `undo_collection_batch`, `collection_history`).
+matching MCP tools (`list_collections`, `create_collection`, `get_collection`, `add_collection_property`,
+`query_collection_rows`, `get_collection_row`, `create_collection_row`, `update_collection_row`,
+`delete_collection_row`, `save_collection_view`, `bulk_update_collection_rows`, `undo_collection_batch`,
+`collection_history`).
 Both paths call the same service layer, so validation and conflict behaviour are identical.
 
 ## Where the data lives
@@ -27,13 +28,15 @@ Backups must copy the database through SQLite, not as a raw file: `sqlite3 colle
 
 ## Schema migrations
 
-The schema has a version, currently **3**, stored in `PRAGMA user_version`. The ordered migration list
-lives in `src/lib/server/migrations.ts`; step 1 is the baseline that also adopts databases created
+The schema has a version, currently **4**, stored in `PRAGMA user_version`. The ordered migration list
+lives in `src/lib/server/migrations.ts`: step 1 is the baseline that also adopts databases created
 before migrations existed (its `CREATE TABLE IF NOT EXISTS` statements are what the app used to run
 on every start), step 2 adds the view-grouping columns (`group_by`, `aggregates`) that grouping and
-column aggregates read, and step 3 adds the revision-batch columns (`batch_id`, `undo_of`) that bulk
-edit and undo write. Versions must strictly increase but need not be contiguous — a build may legitimately
-skip a step another branch owns.
+column aggregates read, step 3 adds the revision-batch columns (`batch_id`, `undo_of`) that bulk
+edit and undo write, and step 4 (`collections-structure`) adds `property.config` (for `relation` and
+`rollup` metadata), `view.layout` (`table` | `board` | `gallery`), `view.board_by`, the `row_content`
+table for per-row Markdown notes, and revision undo/row audit metadata. Versions must strictly
+increase but need not be contiguous — a build may legitimately skip a step another branch owns.
 
 - The runner executes on the first `CollectionStore.open`, i.e. on boot, before the store is used.
 - All pending steps of one run are committed in a single transaction together with their
@@ -64,14 +67,15 @@ that has shipped: production databases have already recorded its version.
 | Table | Holds |
 |---|---|
 | `collection` | id, name, icon, timestamps |
-| `property` | name, type, options, position; exactly one `title` property |
+| `property` | name, type, options, `config` (`relation` target or `rollup` formula), position; exactly one `title` property |
 | `row` | id, collection, timestamps, position |
+| `row_content` | optional Markdown body per row (`content`, up to 1 MB) |
 | `cell` | `(row, property) → value`; the value is JSON, typed through the property |
-| `view` | name, filters, sorts, visible columns, group_by, aggregates, position |
+| `view` | name, filters, sorts, visible columns, group_by, aggregates, `layout` (`table` \| `board` \| `gallery`), `board_by`, position |
 | `revision` | every row create/update/delete with actor and before/after values; bulk changes share a `batch_id`, undo revisions carry `undo_of` |
 
-Property types: `title`, `text`, `number`, `select`, `multi_select`, `date`, `checkbox`, `url`, `email`.
-A cell is a row in `cell`, not a serialized blob — filtering and sorting happen in SQL.
+Property types: `title`, `text`, `number`, `select`, `multi_select`, `date`, `checkbox`, `url`, `email`, `relation` (`config: { target_collection_id }`), and `rollup` (`config: { relation_property, target_property?, fn }` with `fn` in `count | sum | average | min | max`).
+Scalar cells sit in `cell` so filtering and sorting execute in SQL; relations resolve into `resolved_relations` with target titles, and rollups compute across related rows in batch.
 
 ## Filtering and sorting
 
@@ -111,8 +115,8 @@ response carries `aggregates: {property: {fn, value}}`. Functions and the types 
 |---|---|---|
 | `count` | all types | the row count |
 | `count_values` | all types | filled cells only; empty strings and `[]` do not count |
-| `sum`, `average` | `number` | `average` divides by the filled count and is `null` when nothing is filled |
-| `min`, `max` | `number`, `date`, `text`, `title`, `url`, `email` | compares the raw stored values |
+| `sum`, `average` | `number`, `rollup` | `average` divides by the filled count and is `null` when nothing is filled |
+| `min`, `max` | `number`, `date`, `text`, `title`, `url`, `email`, `rollup` | compares the raw or computed values |
 
 Requests with an unknown group/aggregate property or a function the type does not allow fail with
 `400` (`bad_group` / `bad_aggregate`) and change nothing. A saved view whose group or aggregate
@@ -140,24 +144,30 @@ instance is never touched. A passing run ends with `WALK COMPLETE`; the capture 
 
 ```
 GET    /api/v1/databases                         list with row/view counts
-POST   /api/v1/databases                         create {name, icon?, properties:[{name,type,options?}]}
+POST   /api/v1/databases                         create {name, icon?, properties:[{name,type,options?,config?}]}
 GET    /api/v1/databases/:id                     collection, properties, views
 PATCH  /api/v1/databases/:id                     rename {name?, icon?}
 DELETE /api/v1/databases/:id
+POST   /api/v1/databases/:id/properties          add a property (including relation & rollup)
+PATCH  /api/v1/databases/:id/properties/:propId  rename/reconfigure a property
+DELETE /api/v1/databases/:id/properties/:propId  delete a non-title property
 
 GET    /api/v1/databases/:id/rows?view=&limit=&offset=&group=prop&filter=prop:op:value&sort=prop:asc
-POST   /api/v1/databases/:id/rows                {values:{...}, actor?}
-PATCH  /api/v1/databases/:id/rows/:rowId         {values:{...}, actor?, base_updated_at?}
+POST   /api/v1/databases/:id/rows                {values:{...}, content?, actor?}
+GET    /api/v1/databases/:id/rows/:rowId         single row, resolved relations, Markdown content
+PATCH  /api/v1/databases/:id/rows/:rowId         {values:{...}, content?, actor?, base_updated_at?}
 DELETE /api/v1/databases/:id/rows/:rowId
 POST   /api/v1/databases/:id/rows/bulk           {rows:[{id, base_updated_at?}], values:{...}, actor?, dry_run?}
 POST   /api/v1/databases/:id/rows/bulk/:batchId/undo  {actor?, dry_run?}
 POST   /api/v1/databases/:id/query               {filters, sorts, limit, offset, view, group_by, aggregates}
+GET    /api/v1/databases/:id/history             revision feed for this collection
 
 GET    /api/v1/databases/:id/views
-POST   /api/v1/databases/:id/views               {id?, name, filters?, sorts?, columns?, group_by?, aggregates?}
+POST   /api/v1/databases/:id/views               {id?, name, filters?, sorts?, columns?, group_by?, aggregates?, layout?, board_by?}
 DELETE /api/v1/databases/:id/views/:viewId
 
 GET    /api/v1/databases/:id/export?format=csv   download all rows; format=csv (default) or json
+GET    /databases/:id/export?format=csv          read-only web UI download (no bearer token needed)
 POST   /api/v1/databases/import/preview          {path} — report the tables of one page
 POST   /api/v1/databases/import                  {path, table, name?, columns?, dry_run?}
 ```
@@ -207,14 +217,21 @@ all-ISO-date → date, true/false → checkbox). It writes nothing. `import` cre
 one table and leaves the page untouched; the page and the collection then diverge, so a migration has
 to decide which one becomes canonical.
 
-## Notion reference
+## Notion reference & Collections 2.0 UI
 
-The implemented subset follows Notion's database model: one row per record, typed properties,
-table view, filters, multi-key sorts, saved views per database, collapsible grouping with per-group
-counts and footer aggregates. Not implemented yet: inline cell editing, board/calendar/timeline
-layouts, relations/rollups/formulas, per-group aggregates, per-view property visibility beyond
-columns, and per-cell revision display. Live updates ride the existing SSE stream (`/_ui/events`),
-so an open table reloads when a row changes.
+Collections support Notion-style workflows in `/databases/:id`:
+
+- **Views & Toolbar**: switch between **Table**, Kanban **Board** (`board_by` lanes with drag-and-drop and column totals), and **Gallery** layouts; filter inline with quick search (`?q=`) or the collapsible filter builder; toggle visible columns; calculate column aggregates in the table footer; create new databases (`/databases`) or properties (`+ Property`, including `relation` and `rollup`) when `COLLECTIONS_UI_WRITE=1`; download CSV/JSON snapshots from the header.
+- **Inline editing & Side-Peek**: toggle checkboxes, select dropdowns, and scalar cells directly in the table (`?/patchCell`), or click any row title to open the right-hand **Row Side-Peek drawer** with property editors, a tabbed Write/Preview Markdown `content` editor, incoming row backlinks (`Referenced by`), and row revision history.
+- **Embedded `database` blocks**: Markdown fenced ```` ```database ```` blocks accept either a bare collection name or YAML keys (`collection`, `view`, `limit`, `sort`) and render clickable row links opening directly into `/databases/<id>?row=<rowId>`.
+
+Live updates ride the SSE stream (`/_ui/events`), reloading open views cleanly while deferring reloads if focus is inside an inline cell or peek input.
+
+![Collections Table view with inline editing, relation pills, colored chips, and footer aggregates](assets/collections-table-desktop.png)
+![Collections Kanban Board view](assets/collections-board-desktop.png)
+![Collections Gallery view](assets/collections-gallery-desktop.png)
+![Row Side-Peek drawer with rendered Markdown notes and backlinks](assets/collections-peek-desktop.png)
+![Collections responsive card view below 640px](assets/collections-table-mobile.png)
 
 ## Verification
 
