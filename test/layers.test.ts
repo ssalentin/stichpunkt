@@ -97,6 +97,15 @@ describe('layer visibility in the tools', () => {
 });
 
 describe('check_manifest layers', () => {
+	it('accepts empty legacy reservations while still checking ordinary folders and blocking legacy writes', async () => {
+		const { mdwiki } = await makeMdwiki();
+		await mdwiki.writePage('MANIFEST', '---\nmanifest: 1\nsummary: Shared wiki\nfolders:\n  Archive: { layer: working }\n  Empty: {}\nlayers:\n  working: { label: Legacy }\n---\n');
+		expect((await mdwiki.checkManifest()).issues.map((issue) => issue.path)).toEqual(['folders.Empty']);
+		await mdwiki.writePage('Empty/Page', 'Shared note');
+		expect(await mdwiki.checkManifest()).toEqual({ ok: true, issues: [] });
+		await expect(mdwiki.writePage('Archive/Page', 'text')).rejects.toMatchObject({ code: 'upgrade_required' });
+	});
+
 	it('reports unknown layer blocks, unused layers and tags without tag.define', async () => {
 		const { mdwiki } = await makeMdwiki();
 		await mdwiki.writePage('MANIFEST', `---

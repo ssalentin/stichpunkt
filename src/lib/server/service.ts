@@ -400,6 +400,9 @@ export class Mdwiki {
 			} else {
 				folders.set(normalized, key);
 			}
+			// A retired working folder reserves a path for old backups. Populating it
+			// would block the space, so it must be allowed to remain empty.
+			if (rules.folders?.[key]?.layer === 'working') continue;
 			// a folder exists when it has pages below it or its own root page (Folder.md)
 			if (!pages.some((page) => page === normalized || page.startsWith(normalized + '/'))) {
 				issues.push({ path: `folders.${key}`, message: `Folder "${key}" has no page` });
