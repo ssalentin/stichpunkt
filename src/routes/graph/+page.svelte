@@ -10,8 +10,6 @@
 	// svelte-ignore state_referenced_locally -- synced in $effect below
 	let graph = $state<GraphData>(data.graph);
 	// svelte-ignore state_referenced_locally
-	let includeWorking = $state(data.includeWorking);
-	// svelte-ignore state_referenced_locally
 	let selectedId = $state<string>(data.focus || '');
 
 	let folderFilter = $state('');
@@ -54,10 +52,8 @@
 
 	$effect(() => {
 		const g = data.graph;
-		const inc = data.includeWorking;
 		const foc = data.focus;
 		graph = g;
-		includeWorking = inc;
 		if (foc) selectedId = foc;
 		untrack(() => initSim(g, foc));
 	});
@@ -285,19 +281,6 @@
 		return null;
 	}
 
-	async function toggleDrafts(on: boolean) {
-		includeWorking = on;
-		try {
-			const res = await fetch(`/_ui/graph?include_working=${on ? '1' : '0'}`);
-			if (res.ok) {
-				graph = (await res.json()) as GraphData;
-				initSim(graph, untrack(() => selectedId));
-			}
-		} catch {
-			/* fallback to current graph */
-		}
-	}
-
 	function resetView() {
 		camX = 0;
 		camY = 0;
@@ -370,7 +353,6 @@
 			</select>
 			<label class="gchk"><input type="checkbox" bind:checked={showOrphans} /><span>Orphans</span></label>
 			<label class="gchk"><input type="checkbox" bind:checked={showLabels} /><span>Labels</span></label>
-			<label class="gchk"><input type="checkbox" checked={includeWorking} onchange={(e) => void toggleDrafts((e.currentTarget as HTMLInputElement).checked)} /><span>Drafts</span></label>
 			<div class="gzoom">
 				<button type="button" class="btn small" onclick={() => zoomBy(0.8)} aria-label="Zoom out">−</button>
 				<button type="button" class="btn small" onclick={resetView}>Reset</button>

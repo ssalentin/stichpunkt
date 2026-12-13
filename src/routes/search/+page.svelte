@@ -3,9 +3,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import { goto, replaceState } from '$app/navigation';
 	import { rank, type Titled } from '#lib/fuzzy';
-	import { layerInView } from '#lib/layers';
 	import type { SearchResult } from '#lib/server/search';
-	import { ui } from '#lib/ui.svelte';
 	import { onMount } from 'svelte';
 
 	let { data } = $props();
@@ -33,15 +31,14 @@
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let activeFetch: AbortController | null = null;
 
-	/** Filter the server's all-layer result by sidebar view + type tab; no roundtrip. */
+	/** Filter the server's results by type tab; no roundtrip. */
 	const result = $derived.by(() => {
 		const raw = serverResult;
 		if (!raw) return null;
-		const layerHits = raw.results.filter((hit) => layerInView(hit.layer, ui.layerView));
-		const pageHits = layerHits.filter((hit) => !hit.row);
-		const rowHits = layerHits.filter((hit) => !!hit.row);
-		const visibleHits = filterTab === 'pages' ? pageHits : filterTab === 'rows' ? rowHits : layerHits;
-		const perPage = raw.per_page.filter((entry) => layerInView(entry.layer, ui.layerView));
+		const pageHits = raw.results.filter((hit) => !hit.row);
+		const rowHits = raw.results.filter((hit) => !!hit.row);
+		const visibleHits = filterTab === 'pages' ? pageHits : filterTab === 'rows' ? rowHits : raw.results;
+		const perPage = raw.per_page;
 		const folders = new Map<string, number>();
 		const tags = new Map<string, number>();
 		for (const hit of pageHits) {
@@ -66,9 +63,9 @@
 	});
 
 	const terms = $derived(result?.terms ?? []);
-	const recent = $derived(data.recent.filter((entry: { layer?: string }) => layerInView(entry.layer ?? 'reading', ui.layerView)));
+	const recent = $derived(data.recent);
 	const jumps = $derived(
-		q.trim() ? rank(data.jumpTitles.filter((j: { layer?: string }) => layerInView(j.layer ?? 'reading', ui.layerView)), q, [], 4) : []
+		q.trim() ? rank(data.jumpTitles, q, [], 4) : []
 	);
 	const tagHits = $derived.by(() => {
 		const needle = q.trim().replace(/^#/, '').toLowerCase();
@@ -126,7 +123,7 @@
 			loading = true;
 			try {
 				const res = await fetch(
-					`/_ui/search?q=${encodeURIComponent(nextQ)}&limit=200&include_working=1&sort=${nextSort}`,
+					`/_ui/search?q=${encodeURIComponent(nextQ)}&limit=200&sort=${nextSort}`,
 					{ signal: activeFetch.signal }
 				);
 				if (!res.ok) return;

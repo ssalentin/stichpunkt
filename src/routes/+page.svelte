@@ -2,11 +2,10 @@
 	import { BRAND, BRAND_TAGLINE, BRAND_DESCRIPTION } from '#lib/brand';
 	import Logo from '#lib/components/Logo.svelte';
 	import { ui } from '#lib/ui.svelte';
-	import { layerInView } from '#lib/layers';
 
 	let { data } = $props();
 
-	const recent = $derived(data.recent.filter((entry: { layer?: string }) => layerInView(entry.layer ?? 'reading', ui.layerView)));
+	const recent = $derived(data.recent);
 </script>
 
 <svelte:head>
@@ -54,5 +53,5 @@
 		</section>
 	{/if}
 
-	<p class="home-foot muted">{data.pageCount} {data.pageCount === 1 ? 'page' : 'pages'} · written by agents through MCP</p>
+	<p class="home-foot muted">{data.pageCount} {data.pageCount === 1 ? 'page' : 'pages'}</p>
 </div>

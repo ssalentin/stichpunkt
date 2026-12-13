@@ -3,7 +3,6 @@
 	import Icon from './Icon.svelte';
 	import ThemeSwitch from './ThemeSwitch.svelte';
 	import Tree from './Tree.svelte';
-	import LayerSwitch from './LayerSwitch.svelte';
 	import { ui } from '#lib/ui.svelte';
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
@@ -21,8 +20,6 @@
 		recent,
 		tags,
 		current,
-		layerLabels,
-		layersEnabled = false,
 		manifestState = 'missing',
 		manifestTitle = 'Manifest',
 		manifestActive = false,
@@ -36,8 +33,6 @@
 		recent: { path: string; title: string }[];
 		tags: { name: string }[];
 		current: string;
-		layerLabels: Record<string, string>;
-		layersEnabled?: boolean;
 		manifestState?: 'ok' | 'warn' | 'bad' | 'missing';
 		manifestTitle?: string;
 		manifestActive?: boolean;
@@ -137,7 +132,6 @@
 		</div>
 
 		<div class="drawer-body">
-			<LayerSwitch labels={layerLabels} enabled={layersEnabled} />
 			<h2>System</h2>
 			<ul class="recent">
 				<li>

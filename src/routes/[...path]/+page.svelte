@@ -103,9 +103,6 @@
 				<span class="page-brand-tag">{BRAND_TAGLINE}</span>
 			</div>
 		{/if}
-		{#if data.view.layer === 'working'}
-			<p class="layer-badge" role="note" aria-label="{data.layers.working} draft, not curated">{data.layers.working} draft, not curated</p>
-		{/if}
 		<div class="page-meta" aria-label="Page metadata">
 			<span class="meta-stat">{data.view.readingTimeMin} min read</span>
 			<span class="meta-sep" aria-hidden="true">·</span>
@@ -134,7 +131,7 @@
 {:else}
 	<article class="page">
 		<h1>{data.name}</h1>
-		<p class="muted">This page does not exist. Pages are written by agents through the MCP server.</p>
+		<p class="muted">This page does not exist. Create it through MCP or the API.</p>
 		{#if data.namespace.length}
 			<h2>In {data.name}/</h2>
 			<ul>{#each data.namespace as p}<li><a href="/{encodeURI(p.path)}" title={p.path}>{p.title ?? p.path}</a></li>{/each}</ul>

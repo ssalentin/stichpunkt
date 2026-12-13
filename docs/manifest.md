@@ -1,4 +1,4 @@
-# Agent manifest
+# Space manifest
 
 An optional page named `MANIFEST` in the space root. The YAML frontmatter is machine-readable; the body is prose for humans and agents. Without a manifest the app behaves exactly as before.
 
@@ -18,19 +18,8 @@ folders:
 actors:
   alice: { name: "Alice A." }
 checks: [secrets, links, frontmatter, owner, stand_age]
-layers:
-  pages:
-    MANIFEST: config
-    CONFIG: config
-  working:
-    label: Working
-    pages:
-      require_agent: true
-    checks: [links]
-viewLabels:
-  all: All
 ---
-Prose rules for humans and agents.
+Shared rules for the space.
 ```
 
 All levels are strict: an unknown key makes the manifest invalid and the previous valid version stays active. `get_manifest` / `GET /api/v1/manifest` returns `{exists, path, hash, rules, prose}`.
@@ -47,9 +36,7 @@ All levels are strict: an unknown key makes the manifest invalid and the previou
 | `pages.stand_field` | frontmatter key holding the page date, default `updated` |
 | `pages.stand_max_age_days` | maximum age in days, default `90` |
 | `pages.require_agent` | when `true`, a write without an actor warns `missing_actor`; default `false` |
-| `folders` | top-level folder → `{owner, template, description, layer}`; `layer` is `reading` (default), `working` or `config` and is inherited by all pages below the folder |
-| `layers` | per layer: `label`, `pages` (same keys as the global block, set keys replace global keys) and `checks` (replaces the global list when set). The reserved `layers.pages` maps exact page paths to a layer. A layer without a block inherits the global rules |
-| `viewLabels.all` | label of the third sidebar view; default `All` |
+| `folders` | top-level folder → `{owner, template, description}` |
 | `actors` | actor slug → `{name}`; display names for history and activity. Records store only the slug |
 | `checks` | warnings to run: `secrets`, `links`, `frontmatter`, `owner`, `stand_age` |
 
@@ -111,13 +98,9 @@ A leading label such as `updated:` inside the value is tolerated. Values that do
 
 It reports strict-schema errors (unknown keys, invalid enum values, wrong types), `allowed_tags` without a matching `tag.define` name from `CONFIG`, folders without any page below them, and folder keys that collide after path normalisation (case, surrounding or repeated slashes). It does not run page warnings. Without a manifest the answer is `{ok: true, issues: []}`.
 
-## Layers
+## Compatibility with older manifests
 
-`folders.Notes.layer: working` puts every page below `Notes/` into the working layer; a folder without `layer` is `reading`. Root pages are `reading` unless mapped or tagged explicitly.
-
-A page's layer resolves in this order: `layers.pages.<exact path>` (no leading slash, no `.md`) → frontmatter `layer` (`reading`, `working` or `config`) → folder layer → `reading`. `layers.pages` is exact, not a prefix; it is the documented way to put `MANIFEST` and `CONFIG` into `config`, because root pages do not fall under a folder rule. An invalid frontmatter `layer` is ignored at runtime and reported by `check_manifest`, never as a write warning. The page's layer selects the effective rules: a key set under `layers.<layer>.pages` replaces the global key, unset keys inherit; `layers.<layer>.checks` replaces the global check list (an empty list disables checks for that layer). `layers.<layer>.label` is the display name (defaults: `Notes`, `Working`, `Config`).
-
-`check_manifest` reports unknown layer keys, layer blocks without any folder, folder collisions and `allowed_tags` without a `tag.define` (global and per layer).
+Older files can retain `folders.*.layer`, `layers` and `viewLabels`. Labels no longer control navigation. Validation still honors per-key page rules and check overrides. Exact paths in `layers.pages` take priority over page frontmatter, then the top-level folder, then the default `reading`. Both `reading` and `config` belong to the same knowledge base. An effective `working` classification requires [offline review](upgrade-1.2.md). Keep the original declarations intact until the review is complete.
 
 ## Fixed place in the app
 
@@ -125,12 +108,12 @@ A page's layer resolves in this order: `layers.pages.<exact path>` (no leading s
 
 - status: missing, active, active with warnings, or invalid
 - version hash, last change, `Stand`, page and folder counts
-- folders, page rules, layers, page overrides, checks and actors as tables
+- folders, page rules, checks and actors as tables
 - the prose rules and the frontmatter YAML, folding open on demand
 - a link to the raw page at `/MANIFEST`
 - an editor for the whole file: it validates before writing, saves in place against the version you opened, and refuses a concurrent change instead of overwriting it
 
-The page is excluded from the note tree, the recent list and the quick switcher, so it no longer competes with reading pages. `move_page` and `delete_page` reject it with `409 manifest_fixed`; it is changed in place with `write_page` and the existing validity check. An invalid file on disk is never applied, and the console shows that the last valid version is still active.
+The page is excluded from the note tree, the recent list and the quick switcher, so it no longer competes with reading pages. `move_page` and `delete_page` reject it with `409 manifest_fixed`; it is changed in place with `write_page` and the existing validity check. An invalid file on disk is never applied, and the console shows the last valid version when available. An invalid manifest at cold start requires offline repair.
 
 The editor is the one deliberate exception to the read-only web UI: a form action on `/manifest` only, protected by SvelteKit's origin check for form posts. Every other UI route still refuses writes, and API/MCP writes are unchanged. It is off unless the instance sets `MANIFEST_UI_WRITE=1`, and requests that arrive through the token router (`X-Mdwiki-Zone`) are refused even when it is on, so the editor stays a people-only path.
 

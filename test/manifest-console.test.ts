@@ -16,7 +16,6 @@ pages:
 folders:
   Notes:
     owner: "alice"
-    layer: working
     description: "Scratch notes"
 checks: [links]
 ---
@@ -53,11 +52,9 @@ describe('manifest as a fixed system page', () => {
 		expect(view.valid).toBe(true);
 		expect(view.stale).toBe(false);
 		expect(view.rules?.summary).toBe('Space rules for tests.');
-		expect(view.folders).toEqual([{ name: 'Notes', owner: 'alice', description: 'Scratch notes', layer: 'working', pages: 1 }]);
-		expect(view.labels.working).toBe('Working');
+		expect(view.folders).toEqual([{ name: 'Notes', owner: 'alice', description: 'Scratch notes', pages: 1 }]);
 		expect(view.proseHtml).toContain('Prose rules for humans and agents.');
 		expect(view.yaml).toContain('summary: Space rules for tests.');
-		expect(view.layers.find((l) => l.layer === 'reading')?.hasOverrides).toBe(false);
 	});
 
 	it('keeps the last valid rules active when the file on disk turns invalid', async () => {

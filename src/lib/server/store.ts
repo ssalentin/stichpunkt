@@ -147,14 +147,15 @@ export class Store {
 	}
 
 	/** Lists markdown files, skipping dot entries, directory symlinks and anything that resolves outside the root. */
-	async scan(): Promise<FileInfo[]> {
+	async scan({ strict = false } = {}): Promise<FileInfo[]> {
 		const realRoot = await fs.realpath(this.root);
 		const out: FileInfo[] = [];
 		const walk = async (dir: string, rel: string) => {
 			let entries;
 			try {
 				entries = await fs.readdir(dir, { withFileTypes: true });
-			} catch {
+			} catch (error) {
+				if (strict) throw error;
 				return;
 			}
 			for (const ent of entries) {
@@ -173,7 +174,8 @@ export class Store {
 					else if (st.isFile() && /\.md$/i.test(ent.name)) {
 						out.push({ rel: childRel.normalize('NFC'), mtimeMs: st.mtimeMs, size: st.size });
 					}
-				} catch {
+				} catch (error) {
+					if (strict) throw error;
 					// vanished or unreadable entry: ignore, the next poll sees the final state
 				}
 			}

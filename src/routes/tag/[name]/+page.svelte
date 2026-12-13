@@ -1,9 +1,7 @@
 <script lang="ts">
 	import { BRAND } from '#lib/brand';
-	import { layerInView } from '#lib/layers';
-	import { ui } from '#lib/ui.svelte';
 	let { data } = $props();
-	const pages = $derived(data.pages.filter((entry: { layer?: string }) => layerInView(entry.layer ?? 'reading', ui.layerView)));
+	const pages = $derived(data.pages);
 </script>
 
 <svelte:head><title>#{data.tag} · {BRAND}</title></svelte:head>

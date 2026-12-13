@@ -12,7 +12,6 @@
 		type TitledItem
 	} from '#lib/client/commands';
 	import { fuzzyScore, highlightSegments, rank } from '#lib/fuzzy';
-	import { layerInView } from '#lib/layers';
 	import type { SearchHit } from '#lib/server/search';
 	import { recentPages, ui } from '#lib/ui.svelte';
 	import { tick } from 'svelte';
@@ -66,8 +65,7 @@
 		const timer = setTimeout(async () => {
 			searching = true;
 			try {
-				const inc = ui.layerView === 'reading' ? '0' : '1';
-				const res = await fetch(`/_ui/search?q=${encodeURIComponent(query)}&limit=6&include_working=${inc}`, {
+				const res = await fetch(`/_ui/search?q=${encodeURIComponent(query)}&limit=6`, {
 					signal: controller.signal
 				});
 				if (!res.ok) return;
@@ -85,7 +83,6 @@
 		};
 	});
 
-	const visibleItems = $derived(titles.filter((item) => layerInView(item.layer ?? 'reading', ui.layerView)));
 	const currentHeadings = $derived<{ level: number; text: string; slug: string }[]>(
 		page.data.kind === 'page' && page.data.view?.headings ? page.data.view.headings : []
 	);
@@ -179,7 +176,7 @@
 		}
 
 		// Default mode: pages + matching databases + instant full-text hits + full-search action
-		const matches = rank(visibleItems, needle, recentPages(), needle ? 7 : 10);
+		const matches = rank(titles, needle, recentPages(), needle ? 7 : 10);
 		const seenPaths = new Set<string>();
 		for (const m of matches) {
 			seenPaths.add(m.path);

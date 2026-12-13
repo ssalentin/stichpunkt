@@ -37,9 +37,9 @@
 	</header>
 
 	<p class="muted intro">
-		The manifest is this space's rulebook: it defines folders, layers, checks and the summary every agent receives.
+		The manifest is this space's rulebook: it defines folders, checks and the summary every agent receives.
 		It is a fixed system page. It cannot be moved or deleted, and an invalid version is never applied.
-		Agents change it in place through <code>write_page("MANIFEST", …)</code>; this console is the same path for people.
+		This console and <code>write_page("MANIFEST", …)</code> use the same file.
 	</p>
 
 	{#if !m.exists}
@@ -84,13 +84,12 @@
 				{#if m.folders.length}
 					<div class="scroll">
 						<table>
-							<thead><tr><th>Folder</th><th>Owner</th><th>Layer</th><th>Pages</th><th>Description</th></tr></thead>
+							<thead><tr><th>Folder</th><th>Owner</th><th>Pages</th><th>Description</th></tr></thead>
 							<tbody>
 								{#each m.folders as folder (folder.name)}
 									<tr>
 										<td><a href="/ns/{encodeURI(folder.name)}">{folder.name}/</a></td>
 										<td>{folder.owner ?? '—'}</td>
-										<td>{m.labels[folder.layer] ?? folder.layer}</td>
 										<td>{folder.pages}</td>
 										<td class="muted">{folder.description ?? ''}</td>
 									</tr>
@@ -114,46 +113,12 @@
 			{/if}
 
 			<section class="block">
-				<h2>Layers</h2>
-				<div class="scroll">
-					<table>
-						<thead><tr><th>Layer</th><th>Label</th><th>Checks</th><th>Overrides</th></tr></thead>
-						<tbody>
-							{#each m.layers as layer (layer.layer)}
-								<tr>
-									<td><code>{layer.layer}</code></td>
-									<td>{layer.label ?? m.labels[layer.layer]}</td>
-									<td>{layer.checks ? layer.checks.join(', ') || 'none' : 'inherited'}</td>
-									<td>{layer.hasOverrides ? 'yes' : '—'}</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
-			</section>
-
-			{#if Object.keys(m.pagesMap).length}
-				<section class="block">
-					<h2>Page overrides</h2>
-					<div class="scroll">
-						<table>
-							<thead><tr><th>Page</th><th>Layer</th></tr></thead>
-							<tbody>
-								{#each Object.entries(m.pagesMap) as [page, layer] (page)}<tr><td><code>{page}</code></td><td>{m.labels[layer] ?? layer}</td></tr>{/each}
-							</tbody>
-						</table>
-					</div>
-				</section>
-			{/if}
-
-			<section class="block">
 				<h2>Checks</h2>
 				{#if m.rules.checks?.length}
 					<p class="chips">{#each m.rules.checks as check (check)}<span class="chip">{check}</span>{/each}</p>
 				{:else}
 					<p class="muted">No checks enabled.</p>
 				{/if}
-				{#if m.rules.viewLabels?.all}<p class="muted">Third sidebar view is labelled “{m.rules.viewLabels.all}”.</p>{/if}
 			</section>
 
 			{#if m.rules.actors && Object.keys(m.rules.actors).length}
