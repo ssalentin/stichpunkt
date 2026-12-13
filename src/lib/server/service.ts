@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { allViewLabel, checkPage, folderOwner, layerBlockOf, layerLabels as labelsForLayers, layerOfPage, LAYERS, MANIFEST_PAGE, manifestInstructions, parseDateValue, parseManifest, rulesForPage, sameActor, type Layer, type ManifestIssue, type ManifestRules, type PageWarning } from './agent-manifest';
+import { checkPage, folderOwner, layerOfPage, LAYERS, MANIFEST_PAGE, manifestInstructions, parseDateValue, parseManifest, rulesForPage, sameActor, type Layer, type ManifestIssue, type ManifestRules, type PageWarning } from './agent-manifest';
 import { loadConfig, type MdwikiConfig } from './config';
 import { MdwikiError } from './errors';
 import { escapeHtml, parseFrontmatter, readingTimeMinutes, slugify, renderBody, sectionOf, wordCount, type EmbedRef, type ExprSource, type PagesBlock, type Rendered, type Widget } from './markdown';
@@ -110,6 +110,8 @@ export class Mdwiki {
 	private rowsWaiter: (() => void) | null = null;
 	private rowsDirty = new Set<string>();
 	private rowsTimer: NodeJS.Timeout | null = null;
+	// Recheck after writes and filesystem refreshes, including changes to the manifest.
+	private checkedSpace: { key: string; blocked: boolean } | null = null;
 	private cachedTree: { key: string; value: TreeNode[] } | null = null;
 	private cachedRecent: { key: string; byLimit: Map<number, ReturnType<typeof summary>[]> } | null = null;
 	private cachedTags: { version: number; value: { name: string; count: number }[] } | null = null;
@@ -204,14 +206,27 @@ export class Mdwiki {
 		}
 	}
 
+	needsUpgrade(): boolean {
+		if (this.manifestInvalid && !this.manifest) return true;
+		const key = this.navKey();
+		if (this.checkedSpace?.key !== key) {
+			let blocked = false;
+			for (const page of this.index.pages.values()) {
+				if (layerOfPage(this.manifest?.rules ?? null, page.path, page.frontmatter) === 'working') {
+					blocked = true;
+					break;
+				}
+			}
+			this.checkedSpace = { key, blocked };
+		}
+		return this.checkedSpace.blocked;
+	}
+
 	// ---- queries -------------------------------------------------------------------------
 
-	search(query: string, limit = 30, includeWorking = false, sort: 'relevance' | 'recent' = 'relevance') {
-		const layersConfigured = this.hasLayerConfig();
+	search(query: string, limit = 30, sort: 'relevance' | 'recent' = 'relevance') {
 		return this.index.search(String(query ?? ''), clamp(limit, 1, 200), {
-			includeWorking,
 			layerOf: (path) => this.layerOf(path),
-			legacyMetaDamping: !layersConfigured,
 			sort
 		});
 	}
@@ -221,9 +236,9 @@ export class Mdwiki {
 		return this.index.list(prefix).map((p) => summary(p, this.layerOf(p.path)));
 	}
 
-	/** Page list for `list_pages` and REST: working hidden unless asked for, paged. */
-	listPagesResult(prefix = '', opts: { includeWorking?: boolean; limit?: number; offset?: number } = {}) {
-		const all = this.index.list(prefix).filter((p) => opts.includeWorking || this.layerOf(p.path) !== 'working');
+	/** Page list for `list_pages` and REST: paged. */
+	listPagesResult(prefix = '', opts: { limit?: number; offset?: number } = {}) {
+		const all = this.index.list(prefix).filter((p) => this.layerOf(p.path) !== 'working');
 		const offset = Math.max(0, opts.offset ?? 0);
 		const limit = clamp(opts.limit ?? 200, 1, 1000);
 		const pages = all.slice(offset, offset + limit).map((p) => summary(p, this.layerOf(p.path)));
@@ -232,24 +247,6 @@ export class Mdwiki {
 
 	layerOf(path: string): Layer {
 		return layerOfPage(this.manifest?.rules ?? null, path, this.index.get(path)?.frontmatter);
-	}
-
-	layerLabels() {
-		return labelsForLayers(this.manifest?.rules ?? null);
-	}
-
-	/** True when the manifest actually declares a layer (folder or block). */
-	hasLayerConfig(): boolean {
-		const rules = this.manifest?.rules;
-		return Object.keys(rules?.layers ?? {}).length > 0 || Object.values(rules?.folders ?? {}).some((folder) => folder.layer !== undefined);
-	}
-
-	layers() {
-		return {
-			labels: { ...this.layerLabels(), all: allViewLabel(this.manifest?.rules ?? null) },
-			values: [...LAYERS],
-			enabled: this.hasLayerConfig()
-		};
 	}
 
 	listTags() {
@@ -267,10 +264,9 @@ export class Mdwiki {
 	 * Runs the same declarative query engine as the `pages` block. Agents can try a query here
 	 * (MCP `query_pages` / `POST /api/v1/query`) before writing it into a page.
 	 */
-	queryPages(query: unknown, self = '', includeWorking = false) {
+	queryPages(query: unknown, self = '') {
 		try {
 			return runPagesQuery(this.index, parsePagesQuery(query), self, {
-				includeWorking,
 				layerOf: (path) => this.layerOf(path)
 			});
 		} catch (e) {
@@ -504,7 +500,6 @@ export class Mdwiki {
 				name,
 				owner: folder.owner ?? null,
 				description: folder.description ?? null,
-				layer: folder.layer ?? 'reading',
 				pages: pagePaths.filter((page) => page === name || page.startsWith(name + '/')).length
 			}))
 			.sort((a, b) => a.name.localeCompare(b.name));
@@ -524,18 +519,7 @@ export class Mdwiki {
 			issues: check.issues,
 			proseHtml: rendered.html,
 			yaml: /^---[ \t]*\r?\n([\s\S]*?)\r?\n---/.exec(raw)?.[1] ?? '',
-			labels: labelsForLayers(rules),
-			pagesMap: rules?.layers?.pages ?? {},
 			folders,
-			layers: LAYERS.map((layer) => {
-				const block = layerBlockOf(rules, layer);
-				return {
-					layer,
-					label: block?.label ?? null,
-					checks: block?.checks ?? null,
-					hasOverrides: !!block
-				};
-			}),
 			counts: { pages: pagePaths.length, folders: folders.length }
 		};
 	}
@@ -544,7 +528,9 @@ export class Mdwiki {
 	validatePage(page: unknown, content: unknown, agent?: string): { warnings: PageWarning[] } {
 		if (typeof page !== 'string') throw new MdwikiError(400, 'bad_path', '"path" must be a string');
 		if (typeof content !== 'string') throw new MdwikiError(400, 'bad_content', '"content" must be a string');
-		return { warnings: this.warningsFor(this.pageName(page), content, undefined, agent) };
+		const path = this.pageName(page);
+		this.assertCompatible([{ path, content }]);
+		return { warnings: this.warningsFor(path, content, undefined, agent) };
 	}
 
 	private actorInfo(page: string, agent?: string) {
@@ -567,11 +553,27 @@ export class Mdwiki {
 		return warnings;
 	}
 
-	/** Rejects an invalid MANIFEST before it reaches the disk. */
-	private assertManifestValid(page: string, content: string): void {
-		if (page !== MANIFEST_PAGE) return;
-		const res = parseManifest(content);
-		if (!res.ok) throw new MdwikiError(400, 'manifest_invalid', 'MANIFEST is invalid; the file was not changed', { issues: res.issues });
+	/** Validate the resulting space before any revision or file is written. */
+	private assertCompatible(entries: { path: string; content: string }[]): void {
+		const manifest = entries.find((entry) => entry.path === MANIFEST_PAGE);
+		let rules = this.manifest?.rules ?? null;
+		if (manifest) {
+			const res = parseManifest(manifest.content);
+			if (!res.ok) throw new MdwikiError(400, 'manifest_invalid', 'MANIFEST is invalid; the file was not changed', { issues: res.issues });
+			rules = res.value.rules;
+		}
+		const check = (path: string, fm: Record<string, unknown>) => {
+			if (layerOfPage(rules, path, fm) === 'working') {
+				throw new MdwikiError(409, 'upgrade_required', 'Legacy working pages require offline review. No files changed.');
+			}
+		};
+		for (const entry of entries) check(entry.path, parseFrontmatter(entry.content).data);
+		if (manifest) {
+			const replaced = new Set(entries.map((entry) => entry.path));
+			for (const page of this.index.pages.values()) {
+				if (!replaced.has(page.path)) check(page.path, page.frontmatter);
+			}
+		}
 	}
 
 	// ---- writes --------------------------------------------------------------------------
@@ -589,7 +591,7 @@ export class Mdwiki {
 				const ok = baseHash === '' ? cur === null : curHash === baseHash;
 				if (!ok) throw conflict(cur);
 			}
-			this.assertManifestValid(name, content);
+			this.assertCompatible([{ path: name, content }]);
 			const warnings = this.warningsFor(name, content, undefined, agent);
 			if (cur) await this.recordRevision(name, cur.data, { tool: 'write_page', agent, note, next: content, warnings: warnings.map((w) => w.rule) });
 			const info = await this.store.write(rel, data, 'page');
@@ -611,7 +613,7 @@ export class Mdwiki {
 			const sep = old && !old.endsWith('\n') ? '\n' : '';
 			const next = old + sep + text + (text.endsWith('\n') ? '' : '\n');
 			const data = Buffer.from(next, 'utf8');
-			this.assertManifestValid(name, next);
+			this.assertCompatible([{ path: name, content: next }]);
 			const warnings = this.warningsFor(name, next, undefined, agent);
 			if (cur) await this.recordRevision(name, cur.data, { tool: 'append_to_page', agent, note, next, warnings: warnings.map((w) => w.rule) });
 			const info = await this.store.write(rel, data, 'page');
@@ -673,6 +675,7 @@ export class Mdwiki {
 			}
 			const plan = rewriteLinksForMove(pages, from, to);
 			const movedContent = plan.rewritten.find((r) => r.path === to)?.content ?? raw;
+			this.assertCompatible([{ path: to, content: movedContent }]);
 			const after = new PathResolver([...this.index.pages.keys()].filter((p) => p !== from).concat(to));
 			const warnings = this.warningsFor(to, movedContent, after, agent);
 			const result = {
@@ -780,7 +783,7 @@ export class Mdwiki {
 			if (conflicts.length) {
 				throw new MdwikiError(409, 'conflict', 'One or more pages changed since they were read', { conflicts });
 			}
-			for (const entry of entries) this.assertManifestValid(entry.path, entry.content);
+			this.assertCompatible(entries);
 			const resolver = new PathResolver([...this.index.pages.keys(), ...entries.map((e) => e.path)]);
 			const written = entries.map((entry) => ({
 				path: entry.path,
@@ -1177,12 +1180,12 @@ export class Mdwiki {
 		};
 	}
 
-	graphData(opts: { includeWorking?: boolean; includeHidden?: boolean } = {}): GraphData {
+	graphData(opts: { includeHidden?: boolean } = {}): GraphData {
 		const visible = new Map<string, PageRec>();
 		for (const p of this.index.pages.values()) {
 			if (p.path === MANIFEST_PAGE) continue;
 			if (p.hidden && !opts.includeHidden) continue;
-			if (!opts.includeWorking && this.layerOf(p.path) === 'working') continue;
+			if (this.layerOf(p.path) === 'working') continue;
 			visible.set(p.path, p);
 		}
 		const edgeSet = new Set<string>();

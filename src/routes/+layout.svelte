@@ -9,36 +9,18 @@
 	import Switcher from '#lib/components/Switcher.svelte';
 	import Tree from '#lib/components/Tree.svelte';
 	import Drawer from '#lib/components/Drawer.svelte';
-	import LayerSwitch from '#lib/components/LayerSwitch.svelte';
 	import Lightbox from '#lib/components/Lightbox.svelte';
 	import { APP_VERSION, APP_COMMIT, shortCommit } from '#lib/version';
 	import { startLive } from '#lib/client/live';
-	import { storedFocusMode, storedLayerView, toggleFocusMode, toast, ui, visit } from '#lib/ui.svelte';
+	import { storedFocusMode, toggleFocusMode, toast, ui, visit } from '#lib/ui.svelte';
 	import { install, listenForInstall, pwa } from '#lib/client/pwa.svelte';
 	import { dismissUpdate, update, watchForUpdates } from '#lib/client/update.svelte';
-	import { layerInView } from '#lib/layers';
 	import { onMount } from 'svelte';
 
 	/** sessionStorage marker for the one automatic reload after a chunk gone missing */
 	const PRELOAD_RELOAD_KEY = 'stichpunkt.preload-reload';
 
-	type TreeNodeLike = { name: string; stub: string; path: string; layer?: string; page: boolean; children: TreeNodeLike[] };
-
 	let { data, children } = $props();
-
-	function filterTree(nodes: TreeNodeLike[]): TreeNodeLike[] {
-		const out: TreeNodeLike[] = [];
-		for (const node of nodes) {
-			const children = filterTree(node.children ?? []);
-			const pageVisible = node.page && layerInView(node.layer ?? 'reading', ui.layerView);
-			if (pageVisible || children.length) out.push({ ...node, children });
-		}
-		return out;
-	}
-	const visibleTree = $derived(filterTree((data.tree ?? []) as unknown as TreeNodeLike[]));
-	const visibleRecent = $derived((data.recent ?? []).filter((entry) => layerInView(entry.layer ?? 'reading', ui.layerView)));
-	const layerLabels = $derived(data.layers?.labels ?? { reading: 'Notes', working: 'Working', config: 'Config', all: 'All' });
-	const layersEnabled = $derived(data.layers?.enabled ?? false);
 
 	const current = $derived(page.data.name ?? '');
 	const view = $derived(page.data.kind === 'page' ? page.data.view : null);
@@ -80,7 +62,6 @@
 	let retryLive = $state<() => void>(() => {});
 
 	onMount(() => {
-		ui.layerView = storedLayerView();
 		ui.focusMode = storedFocusMode();
 		try {
 			treeOpen = localStorage.getItem('stichpunkt.tree') !== '0';
@@ -330,11 +311,10 @@
 	</header>
 
 	<aside class="left">
-		<LayerSwitch labels={layerLabels} enabled={layersEnabled} />
-		<Tree nodes={visibleTree} {current} />
+		<Tree nodes={data.tree} {current} />
 		<h2>Recent</h2>
 		<ul class="recent">
-			{#each visibleRecent as r (r.path)}<li><a href="/{encodeURI(r.path)}" title={r.path} class:live-changed={ui.flash.has(r.path)}>{r.title}</a></li>{/each}
+			{#each data.recent as r (r.path)}<li><a href="/{encodeURI(r.path)}" title={r.path} class:live-changed={ui.flash.has(r.path)}>{r.title}</a></li>{/each}
 		</ul>
 		<h2>Tags</h2>
 		<p class="taglist">
@@ -377,7 +357,7 @@
 	</nav>
 
 	{#if ui.drawer}
-		<Drawer tree={visibleTree} recent={visibleRecent} tags={data.tags} layerLabels={layerLabels} layersEnabled={layersEnabled} {current} {manifestState} {manifestTitle} manifestActive={onManifest} activityActive={onActivity} databasesActive={onDatabases} graphActive={onGraph} healthActive={onHealth} onclose={closeDrawer} />
+		<Drawer tree={data.tree} recent={data.recent} tags={data.tags} {current} {manifestState} {manifestTitle} manifestActive={onManifest} activityActive={onActivity} databasesActive={onDatabases} graphActive={onGraph} healthActive={onHealth} onclose={closeDrawer} />
 	{/if}
 
 	{#if ui.sheet && view}

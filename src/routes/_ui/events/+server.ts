@@ -20,7 +20,8 @@ let clients = 0;
  */
 export const GET: RequestHandler = async ({ request }) => {
 	if (clients >= MAX_CLIENTS) return new Response('Too many live connections', { status: 503, headers: { 'retry-after': '30' } });
-	const { index } = await getMdwiki();
+	const mdwiki = await getMdwiki();
+	const { index } = mdwiki;
 	const enc = new TextEncoder();
 	let cleanup = () => {};
 
@@ -40,6 +41,8 @@ export const GET: RequestHandler = async ({ request }) => {
 			let timer: ReturnType<typeof setTimeout> | null = null;
 			const flush = () => {
 				timer = null;
+				// A restore may have blocked the space since this stream opened.
+				if (mdwiki.needsUpgrade()) return cleanup();
 				const paths = [...pending].slice(0, MAX_PATHS);
 				pending = new Set();
 				event('change', { boot: BOOT, version: index.version, paths });

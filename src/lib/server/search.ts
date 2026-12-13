@@ -668,13 +668,6 @@ function idf(index: SearchIndex, term: string): number {
 const K1 = 1.2;
 const B = 0.72;
 
-/**
- * Agent helper pages: they list every category, path and rule, so their term coverage makes them
- * compete with the pages that actually explain a topic. They stay findable, but count half when
- * ranking. `includeHidden` (a caller asking for internal material) lifts the dampening.
- */
-const META_WEIGHT = 0.5;
-
 function bm25(tf: number, len: number, avgLen: number, termIdf: number): number {
 	return (termIdf * (tf * (K1 + 1))) / (tf + K1 * (1 - B + (B * len) / Math.max(avgLen, 1)));
 }
@@ -691,12 +684,7 @@ export function runSearch(
 	opts: {
 		limit?: number;
 		includeHidden?: boolean;
-		/** include pages of the working layer (default: hidden) */
-		includeWorking?: boolean;
-		/** layer of a page, used for visibility and the helper-page dampening */
 		layerOf?: (path: string) => string;
-		/** before any layer is configured, keep the historical Intern/ helper dampening */
-		legacyMetaDamping?: boolean;
 		fuzzy?: (needle: string, page: SearchPageInput) => number;
 		sort?: 'relevance' | 'recent';
 		now?: number;
@@ -719,7 +707,7 @@ export function runSearch(
 
 	const matchesPageFilters = (p: PageIndex['pages'][number]) => {
 		if (p.page.hidden && !opts.includeHidden) return false;
-		if (!opts.includeWorking && layerOf(p.page.path) === 'working') return false;
+		if (layerOf(p.page.path) === 'working') return false;
 		const lowPath = p.page.path.toLowerCase();
 		if (parsed.folders.length && !parsed.folders.every((f) => lowPath.startsWith(f + '/'))) return false;
 		if (parsed.excludeFolders.length && parsed.excludeFolders.some((f) => lowPath === f || lowPath.startsWith(f + '/'))) return false;
@@ -785,7 +773,7 @@ export function runSearch(
 				const p = index.byPage[idx];
 				if (matchesPageFilters(p)) candidatePages.push(p);
 			}
-			scored = dampMeta(rank(index, candidatePages, concepts, phrases), layerOf, !!opts.legacyMetaDamping);
+			scored = rank(index, candidatePages, concepts, phrases);
 		}
 	}
 
@@ -836,15 +824,6 @@ function mergeRanked(scored: Scored[], rows: RowScored[], sort: 'relevance' | 'r
 		return all.sort((a, b) => b.stamp - a.stamp || b.score - a.score || (a.page === b.page ? 0 : a.page ? -1 : 1));
 	}
 	return all.sort((a, b) => b.score - a.score || (a.page === b.page ? 0 : a.page ? -1 : 1) || b.stamp - a.stamp);
-}
-
-/** Down-weights pages of the working layer (helper/editorial pages) and re-sorts. */
-function dampMeta(scored: Scored[], layerOf: (path: string) => string, legacyMetaDamping: boolean): Scored[] {
-	for (const s of scored) {
-		const path = s.page.page.path;
-		if (layerOf(path) === 'working' || (legacyMetaDamping && path.startsWith('Intern/'))) s.score *= META_WEIGHT;
-	}
-	return scored.sort((a, b) => b.score - a.score || b.page.page.mtimeMs - a.page.page.mtimeMs);
 }
 
 /** Ranks pages by BM25 over sections and fields, with a coverage penalty for partial matches. */

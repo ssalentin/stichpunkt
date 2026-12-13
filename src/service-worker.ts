@@ -9,10 +9,10 @@ const build: string[] = absolutePaths(immutable.map((f) => f.path), self.locatio
 const files: string[] = absolutePaths(assets.map((f) => f.path), self.location.href);
 
 const SHELL = `shell-${version}`;
-const PAGES = 'pages-v1';
+const PAGES = 'pages-v2';
 const MAX_PAGES = 50;
 const MAX_ASSETS = 100;
-const ASSETS = 'assets-v1';
+const ASSETS = 'assets-v2';
 const OFFLINE = '/offline.html';
 
 // Never cache the machine interfaces or mutating UI calls.
@@ -70,12 +70,13 @@ self.addEventListener('fetch', (event) => {
 					}
 					// a 5xx during a restart is not a page: keep the last known copy instead of
 					// caching or showing the error page
+					if (res.headers.get('x-mdwiki-upgrade') === 'required') return res;
 					if (res.status >= 500) throw new Error(`network error: ${res.status}`);
 					if (res.ok) event.waitUntil(put(PAGES, MAX_PAGES * 2, key, res.clone()));
 					return res;
 				})
 				.catch(async () => {
-					const hit = (await caches.match(key)) ?? (req.mode === 'navigate' ? await caches.match(OFFLINE) : undefined);
+					const hit = (await caches.match(key, { cacheName: PAGES })) ?? (req.mode === 'navigate' ? await caches.match(OFFLINE) : undefined);
 					return hit ?? Response.error();
 				})
 		);
@@ -84,7 +85,7 @@ self.addEventListener('fetch', (event) => {
 
 	// attachments: stale-while-revalidate
 	event.respondWith(
-		caches.match(req).then((hit) => {
+		caches.match(req, { cacheName: ASSETS }).then((hit) => {
 			const net = fetch(req).then((res) => {
 				if (res.ok) event.waitUntil(put(ASSETS, MAX_ASSETS, req, res.clone()));
 				return res;

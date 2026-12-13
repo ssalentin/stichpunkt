@@ -1,6 +1,6 @@
 {
   "name": "mdwiki",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,6 +8,7 @@
     "build": "vite build",
     "start": "node build/index.js",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "check:upgrade": "tsx scripts/check-upgrade.ts",
     "test": "vitest run",
     "search:eval": "vitest run test/search-eval.test.ts --reporter=verbose",
     "migrate": "tsx scripts/migrate.ts",

@@ -705,8 +705,8 @@ describe('embeds (transclusion)', () => {
 	});
 });
 
-describe('layer visibility over MCP and REST', () => {
-	it('hides working pages by default, exposes them with include_working, and labels every answer', async () => {
+describe('shared knowledge base over MCP and REST', () => {
+	it('serves one space and ignores obsolete discovery flags', async () => {
 		const manifest = `---
 manifest: 1
 summary: layers test
@@ -720,7 +720,7 @@ layers:
 `;
 		await call(pagesRoute.PUT, req('PUT', '/x', { content: manifest }), { path: 'MANIFEST' });
 		await call(pagesRoute.PUT, req('PUT', '/x', { content: 'quokkamarker public\n' }), { path: 'Notes/Visible' });
-		await call(pagesRoute.PUT, req('PUT', '/x', { content: 'quokkamarker hidden\n' }), { path: 'Work/Draft' });
+		expect((await call(pagesRoute.PUT, req('PUT', '/x', { content: 'quokkamarker hidden\n' }), { path: 'Work/Draft' })).status).toBe(409);
 
 		const [a, b] = InMemoryTransport.createLinkedPair();
 		await buildMcpServer(mdwiki).connect(b);
@@ -728,35 +728,34 @@ layers:
 		await client.connect(a);
 		const text = (r: unknown) => JSON.parse((r as { content: { text: string }[] }).content[0].text);
 
+		expect(JSON.stringify(await client.listTools())).not.toContain('include_working');
 		const hidden = text(await client.callTool({ name: 'search', arguments: { query: 'quokkamarker' } }));
 		expect(hidden.results.map((r: { path: string }) => r.path)).toEqual(['Notes/Visible']);
 		const shown = text(await client.callTool({ name: 'search', arguments: { query: 'quokkamarker', include_working: true } }));
-		expect(shown.results.map((r: { path: string }) => r.path).sort()).toEqual(['Notes/Visible', 'Work/Draft']);
-		expect(shown.results.find((r: { path: string }) => r.path === 'Work/Draft').layer).toBe('working');
+		expect(shown.results.map((r: { path: string }) => r.path).sort()).toEqual(['Notes/Visible']);
 		expect(shown.per_page[0]).toHaveProperty('layer');
 
 		const list = text(await client.callTool({ name: 'list_pages', arguments: { prefix: 'Work' } }));
 		expect(list.pages).toEqual([]);
 		expect(list.total).toBe(0);
 		const listAll = text(await client.callTool({ name: 'list_pages', arguments: { prefix: 'Work', include_working: true } }));
-		expect(listAll.pages.map((p: { path: string }) => p.path)).toEqual(['Work/Draft']);
-		expect(listAll.pages[0].layer).toBe('working');
+		expect(listAll.pages.map((p: { path: string }) => p.path)).toEqual([]);
 
-		const read = text(await client.callTool({ name: 'read_page', arguments: { path: 'Work/Draft' } }));
-		expect(read.layer).toBe('working');
+		const read = text(await client.callTool({ name: 'read_page', arguments: { path: 'Notes/Visible' } }));
+		expect(read.content).toContain('quokkamarker public');
 
 		const query = text(await client.callTool({ name: 'query_pages', arguments: { folder: 'Work' } }));
 		expect(query.rows).toEqual([]);
 		const queryAll = text(await client.callTool({ name: 'query_pages', arguments: { folder: 'Work', include_working: true } }));
-		expect(queryAll.rows.map((r: { layer: string }) => r.layer)).toEqual(['working']);
+		expect(queryAll.rows.map((r: { layer: string }) => r.layer)).toEqual([]);
 
 		const restSearch = await (await call(searchRoute.GET, req('GET', '/api/v1/search?q=quokkamarker&include_working=true'))).json();
-		expect(restSearch.results.map((r: { path: string }) => r.path).sort()).toEqual(['Notes/Visible', 'Work/Draft']);
+		expect(restSearch.results.map((r: { path: string }) => r.path).sort()).toEqual(['Notes/Visible']);
 		const restList = await (await call(listRoute.GET, req('GET', '/api/v1/pages?prefix=Work&include_working=true'))).json();
-		expect(restList.pages.map((p: { path: string }) => p.path)).toEqual(['Work/Draft']);
-		expect(restList.total).toBe(1);
+		expect(restList.pages.map((p: { path: string }) => p.path)).toEqual([]);
+		expect(restList.total).toBe(0);
 		const restQuery = await (await call(queryRoute.POST, req('POST', '/api/v1/query', { folder: 'Work', include_working: true }))).json();
-		expect(restQuery.rows.map((r: { layer: string }) => r.layer)).toEqual(['working']);
+		expect(restQuery.rows.map((r: { layer: string }) => r.layer)).toEqual([]);
 	});
 });
 

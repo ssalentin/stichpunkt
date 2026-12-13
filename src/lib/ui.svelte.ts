@@ -1,5 +1,3 @@
-import type { LayerView } from './layers';
-
 /** Small shared UI state (runes module). */
 export const ui = $state({
 	switcher: null as null | 'switch',
@@ -13,8 +11,6 @@ export const ui = $state({
 	live: false,
 	/** pages that changed a moment ago (flashed in the tree and the recent list) */
 	flash: new Set<string>(),
-	/** sidebar layer filter; persisted locally, default reading */
-	layerView: 'reading' as LayerView,
 	/** distraction-free Focus mode (hides left/right panels and centers prose) */
 	focusMode: false,
 	/** keyboard shortcuts cheat-sheet modal visibility */
@@ -25,7 +21,6 @@ export const ui = $state({
 	lightbox: null as null | { kind: 'image' | 'svg'; src?: string; svgHtml?: string; alt: string }
 });
 
-const LAYER_KEY = 'stichpunkt.layers';
 const FOCUS_KEY = 'stichpunkt.focus';
 
 export function storedFocusMode(): boolean {
@@ -44,25 +39,6 @@ export function toggleFocusMode(next?: boolean): boolean {
 		/* private mode */
 	}
 	return ui.focusMode;
-}
-
-export function setLayerView(view: LayerView) {
-	ui.layerView = view;
-	try {
-		localStorage.setItem(LAYER_KEY, view);
-	} catch {
-		/* private mode */
-	}
-}
-
-export function storedLayerView(): LayerView {
-	try {
-		const value = localStorage.getItem(LAYER_KEY);
-		if (value === 'reading' || value === 'working' || value === 'all') return value;
-	} catch {
-		/* private mode */
-	}
-	return 'reading';
 }
 
 let toastTimer: ReturnType<typeof setTimeout>;

@@ -230,17 +230,17 @@ All routes require `Authorization: Bearer <token>`. Page names are paths without
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/v1/search?q=&limit=&include_working=` | full-text search over pages and collection rows (working pages hidden by default); the response carries a `rows` count, and a row hit has a `row` object with its `href` |
-| `GET /api/v1/pages?prefix=&include_working=&limit=&offset=` | `{pages,total,truncated}` (working hidden by default) |
+| `GET /api/v1/search?q=&limit=` | full-text search over pages and collection rows; the response carries a `rows` count, and a row hit has a `row` object with its `href` |
+| `GET /api/v1/pages?prefix=&limit=&offset=` | `{pages,total,truncated}` |
 | `GET /api/v1/pages/<path>` | `{content, frontmatter, hash, mtime}` |
 | `PUT /api/v1/pages/<path>` | `{content, base_hash?}`; stale `base_hash` → **409** with `current`; `base_hash: ""` = must not exist |
 | `POST /api/v1/pages/<path>` | `{content}` append |
 | `DELETE /api/v1/pages/<path>` | delete |
 | `GET /api/v1/tags`, `GET /api/v1/tags/<name>` | tags, pages by tag |
 | `GET /api/v1/backlinks/<path>` | backlinks |
-| `POST /api/v1/query` | run a `pages` query (`{tag?, folder?, links-to?, sort?, limit?, show?, columns?, self?, include_working?}`) |
+| `POST /api/v1/query` | run a `pages` query (`{tag?, folder?, links-to?, sort?, limit?, show?, columns?, self?}`) |
 | `PUT /api/v1/attachments/<path>` | raw body upload, any allowed type |
-| `GET /api/v1/manifest` | the [agent manifest](#agent-manifest): `{exists, path, hash, rules, prose}` or `{exists: false}` |
+| `GET /api/v1/manifest` | the [space manifest](#space-manifest): `{exists, path, hash, rules, prose}` or `{exists: false}` |
 | `GET /api/v1/manifest/check` | `{ok, issues}`; validates the manifest without writing |
 | `POST /api/v1/validate` | `{path, content}` → `{warnings}`; checks a page against the manifest, writes nothing |
 | `POST /api/v1/pages/move` | `{from, to, dry_run?, overwrite?}` → `{from, to, dry_run, moved, rewritten, unresolved, warnings, hash, previous_hash?}` |
@@ -265,13 +265,13 @@ See [`docs/tools.md`](docs/tools.md) for every page operation with signature and
 - **history** lists the revisions every MCP/REST write keeps under `.history/` (newest first, deletion and move markers included; each record carries version, actor, `actor_source`, tool, byte counts, warning rules and an optional note). **activity** lists revisions across pages with filters. **diff** returns a unified diff against a revision id, a hash prefix or a date. Direct file edits are not versioned. Details: [`docs/tools.md`](docs/tools.md).
 - **check_links** is read-only: `dead` (target does not resolve), `ambiguous` (bare basename with several candidates), `orphans` (no incoming link; root pages are marked), `anchors` (`#Heading` that does not exist). `path` limits the audit to one page or folder; `include_hidden` also checks pages that are hidden from navigation (the repository's hidden prefix, `Library/` by default).
 
-## Layers
+## One knowledge base
 
-The optional `folders.<name>.layer` (`reading`, `working`, `config`, default `reading`) groups pages for readers. With no layer declarations, nothing changes. Pages of the working layer are hidden from `search`, `list_pages` and `query_pages` unless `include_working: true` is passed; an explicit `in:folder` filter is only a filter and does not unlock them. Every result carries its `layer`; `list_pages` returns `{pages,total,truncated}` and accepts `limit` (default 200) / `offset`; `search` adds `per_page: [{path,count,layer}]`.
+The sidebar, mobile drawer, search, graph, REST and MCP use one set of pages. Folders, links and collections keep their existing paths and identifiers. The system entry **Manifest** opens the same root file returned by `get_manifest`.
 
-`layers.<layer>` can override `label`, `pages` (the same page-rule keys as the global block, per key) and `checks` (replacing the global list when set). `layers.pages` maps exact page paths to a layer (for root pages such as `MANIFEST`/`CONFIG`); a page's frontmatter `layer` comes next, then the folder layer. `viewLabels.all` renames the third switch (default `All`). The web app has a Notes/Working/All switch in the sidebar (labels from the manifest, default English), persisted in `localStorage`; the search page follows it without leaving the page, and working pages show a "draft, not curated" badge. This is visibility, not access control.
+**Upgrading from 1.1 or restoring a backup?** Run the [offline upgrade check](docs/upgrade-1.2.md) on an isolated copy first. Unreviewed legacy working pages block access to the space.
 
-## Agent manifest
+## Space manifest
 
 Optional. A page named `MANIFEST` (`MANIFEST.md` in the space root) holds the documentation rules of the space. The frontmatter is machine-readable, the body is prose for humans and agents. Without it Stichpunkt behaves exactly as before.
 

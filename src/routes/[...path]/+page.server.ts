@@ -20,7 +20,6 @@ export const load: PageServerLoad = async ({ params }) => {
 		kind: 'page' as const,
 		name,
 		namespace: [],
-		view,
-		layers: mdwiki.layerLabels()
+		view
 	};
 };

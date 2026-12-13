@@ -363,9 +363,7 @@ export class SpaceIndex {
 		limit = 30,
 		opts: {
 			includeHidden?: boolean;
-			includeWorking?: boolean;
 			layerOf?: (path: string) => string;
-			legacyMetaDamping?: boolean;
 			sort?: 'relevance' | 'recent';
 		} = {}
 	): SearchResult {

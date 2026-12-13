@@ -36,7 +36,7 @@ export const actions: Actions = {
 					: [];
 				return fail(err.status === 409 ? 409 : 400, {
 					error:
-						err.status === 409
+						err.code === 'conflict'
 							? 'The manifest changed while you were editing. Copy your text, reload, and merge it.'
 							: err.message,
 					issues,

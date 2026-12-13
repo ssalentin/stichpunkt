@@ -108,7 +108,7 @@ describe('ranking', () => {
 		expect(search(pages, 'arzt in:Setup').results).toEqual([]);
 	});
 
-	it('hides working pages and down-weights them when included', () => {
+	it('excludes legacy working pages even on exact title matches', () => {
 		const pages = [
 			page('Intern/Ablage-Konvention', 'Arzt Arzt Arzt Termin Termin Termin Übersicht aller Kategorien', { mtimeMs: 5000 }),
 			page('Gesundheit', 'Beim Arzt einen Termin machen, der Arzt hilft.', { mtimeMs: 1000 })
@@ -119,11 +119,6 @@ describe('ranking', () => {
 		// hidden by default, not even a title hit
 		const hidden = runSearch(index, 'Ablage-Konvention', { layerOf });
 		expect(hidden.results).toEqual([]);
-		// include_working exposes it; the helper-page weight still applies
-		const internal = runSearch(index, 'Arzttermin', { includeWorking: true, layerOf });
-		expect(internal.results[0].path).toBe('Gesundheit');
-		const title = runSearch(index, 'Ablage-Konvention', { includeWorking: true, layerOf });
-		expect(title.results[0].path).toBe('Intern/Ablage-Konvention');
 	});
 
 	it('falls back to fuzzy titles on typos', () => {

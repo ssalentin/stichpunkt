@@ -1,12 +1,12 @@
 import { z } from 'zod';
-import { DEFAULT_LAYER_LABELS, LAYERS, layersInView, type Layer, type LayerView } from '../layers';
 import { frontmatterTags, parseFrontmatter } from './markdown';
 
-/** The special page holding the agent manifest (`MANIFEST.md` in the space root). */
+/** The special page holding the space manifest (`MANIFEST.md` in the space root). */
 export const MANIFEST_PAGE = 'MANIFEST';
 
-export { LAYERS, DEFAULT_LAYER_LABELS, layersInView };
-export type { Layer, LayerView };
+// Legacy rule keys remain readable for upgrade checks and per-page validation.
+export const LAYERS = ['reading', 'working', 'config'] as const;
+export type Layer = (typeof LAYERS)[number];
 
 const pageRules = z.strictObject({
 	required_frontmatter: z.array(z.string()).optional(),
@@ -46,7 +46,7 @@ export const manifestSchema = z.strictObject({
 	folders: z.record(z.string(), folder).optional(),
 	/** per-layer overrides plus `pages` (exact page path -> layer) */
 	layers: layerBlock.optional(),
-	/** display label for the third view; default All */
+	/** Accepted for older files. The UI has one view. */
 	viewLabels: z.strictObject({ all: z.string().min(1).max(40).optional() }).optional(),
 	/** display names per actor slug; records keep only the slug */
 	actors: z.record(z.string(), z.strictObject({ name: z.string().min(1) })).optional(),
@@ -85,7 +85,7 @@ export interface PageWarning {
 }
 
 /** Typed access to one layer's rule block; the reserved `pages` key is not a layer. */
-export function layerBlockOf(rules: ManifestRules | null, layer: Layer) {
+function layerBlockOf(rules: ManifestRules | null, layer: Layer) {
 	const value = (rules?.layers as Record<string, unknown> | undefined)?.[layer];
 	return !value || typeof value !== 'object' ? undefined : (value as z.infer<typeof layerRules>);
 }
@@ -124,18 +124,6 @@ export function rulesForLayer(rules: ManifestRules, layer: Layer): ManifestRules
 
 export function rulesForPage(rules: ManifestRules, page: string, frontmatter?: Record<string, unknown>): ManifestRules {
 	return rulesForLayer(rules, layerOfPage(rules, page, frontmatter));
-}
-
-/** Display labels for the three layers; defaults are English. */
-export function layerLabels(rules: ManifestRules | null): Record<Layer, string> {
-	return Object.fromEntries(
-		LAYERS.map((layer) => [layer, layerBlockOf(rules, layer)?.label ?? DEFAULT_LAYER_LABELS[layer]])
-	) as Record<Layer, string>;
-}
-
-/** Label for the third sidebar view; default All. */
-export function allViewLabel(rules: ManifestRules | null): string {
-	return rules?.viewLabels?.all ?? 'All';
 }
 
 export function parseManifest(raw: string): ManifestParse {

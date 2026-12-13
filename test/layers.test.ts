@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LAYERS, layerInView, layersInView } from '../src/lib/layers';
-import { layerLabels, layerOfPage, parseManifest, rulesForLayer } from '../src/lib/server/agent-manifest';
+import { layerOfPage, parseManifest, rulesForLayer } from '../src/lib/server/agent-manifest';
 import { makeMdwiki } from './helpers';
 
 const MANIFEST = `---
@@ -25,7 +24,6 @@ async function space() {
 	const { mdwiki } = await makeMdwiki();
 	await mdwiki.writePage('MANIFEST', MANIFEST);
 	await mdwiki.writePage('Notes/Reading', 'ordinary public note about a quokka\n');
-	await mdwiki.writePage('Draft/Internal', 'working draft about a quokka\n');
 	await mdwiki.writePage('Settings/Rules', 'config page about a quokka\n');
 	return mdwiki;
 }
@@ -50,48 +48,25 @@ describe('layer resolution', () => {
 		// an unset key inherits the global rule
 		expect(working.pages?.required_frontmatter).toBeUndefined();
 		expect(rulesForLayer(rules, 'reading')).toBe(rules);
-		expect(layerLabels(rules)).toMatchObject({ reading: 'Notes', working: 'Workshop', config: 'Config' });
-	});
-
-	it('maps views to layers', () => {
-		expect(layersInView('reading')).toEqual(['reading', 'config']);
-		expect(layersInView('working')).toEqual(['working']);
-		expect(layersInView('all')).toEqual([...LAYERS]);
-		expect(layerInView('config', 'reading')).toBe(true);
-		expect(layerInView('working', 'reading')).toBe(false);
 	});
 });
 
 describe('layer visibility in the tools', () => {
-	it('hides working pages in search, list_pages and query_pages unless include_working is set', async () => {
+	it('accepts empty legacy declarations and rejects writes that would activate them', async () => {
 		const mdwiki = await space();
-		const hidden = mdwiki.search('quokka');
-		expect(hidden.results.map((h) => h.path).sort()).toEqual(['Notes/Reading', 'Settings/Rules']);
-		expect(hidden.results.every((h) => h.layer !== 'working')).toBe(true);
-		expect(hidden.per_page.map((p) => p.path)).not.toContain('Draft/Internal');
-
-		const shown = mdwiki.search('quokka', 30, true);
-		expect(shown.results.map((h) => h.path)).toContain('Draft/Internal');
-		expect(shown.results.find((h) => h.path === 'Draft/Internal')?.layer).toBe('working');
-
-		// an explicit folder filter is only a filter, it does not unlock the layer
-		expect(mdwiki.search('quokka in:Draft').results).toEqual([]);
-		expect(mdwiki.search('quokka in:Draft', 30, true).results.map((h) => h.path)).toEqual(['Draft/Internal']);
-
-		const list = mdwiki.listPagesResult('');
-		expect(list.pages.map((p) => p.path)).not.toContain('Draft/Internal');
-		const listAll = mdwiki.listPagesResult('', { includeWorking: true });
-		expect(listAll.pages.find((p) => p.path === 'Draft/Internal')?.layer).toBe('working');
-
-		const query = mdwiki.queryPages({ folder: 'Draft' });
-		expect(query.rows).toEqual([]);
-		const queryAll = mdwiki.queryPages({ folder: 'Draft' }, '', true);
-		expect(queryAll.rows.map((r) => [r.path, r.layer])).toEqual([['Draft/Internal', 'working']]);
-
-		expect((await mdwiki.readPage('Draft/Internal')).layer).toBe('working');
-		expect((await mdwiki.readPage('Notes/Reading')).layer).toBe('reading');
-		expect((await mdwiki.renderPage('Draft/Internal'))?.layer).toBe('working');
-		expect(mdwiki.layers()).toMatchObject({ labels: { reading: 'Notes', working: 'Workshop', config: 'Config' } });
+		expect(mdwiki.needsUpgrade()).toBe(false);
+		const error = { code: 'upgrade_required' };
+		expect(() => mdwiki.validatePage('Draft/Internal', 'text')).toThrow('offline review');
+		await expect(mdwiki.writePage('Draft/Internal', 'text')).rejects.toMatchObject(error);
+		await expect(mdwiki.appendToPage('Draft/New', 'text')).rejects.toMatchObject(error);
+		await expect(mdwiki.movePage('Notes/Reading', 'Draft/Moved')).rejects.toMatchObject(error);
+		await expect(mdwiki.writePages([
+			{ path: 'MANIFEST', content: MANIFEST.replace('Draft:', 'Other:') },
+			{ path: 'Other/Page', content: 'text' }
+		])).rejects.toMatchObject(error);
+		await expect(mdwiki.writePage('MANIFEST', MANIFEST.replace('Notes: {}', 'Notes: { layer: working }'))).rejects.toMatchObject(error);
+		expect(mdwiki.index.get('Other/Page')).toBeUndefined();
+		expect(mdwiki.search('quokka').results.map((h) => h.path).sort()).toEqual(['Notes/Reading', 'Settings/Rules']);
 	});
 
 	it('adds layer to search hits and per-page counts', async () => {
@@ -103,13 +78,13 @@ describe('layer visibility in the tools', () => {
 
 	it('pages paging reports total and truncated', async () => {
 		const mdwiki = await space();
-		const first = mdwiki.listPagesResult('', { includeWorking: true, limit: 2 });
+		const first = mdwiki.listPagesResult('', { limit: 2 });
 		expect(first.pages).toHaveLength(2);
 		expect(first.total).toBeGreaterThan(2);
 		expect(first.truncated).toBe(true);
-		const second = mdwiki.listPagesResult('', { includeWorking: true, limit: 2, offset: 2 });
+		const second = mdwiki.listPagesResult('', { limit: 2, offset: 2 });
 		expect(second.pages[0].path).not.toBe(first.pages[0].path);
-		const rest = mdwiki.listPagesResult('', { includeWorking: true, limit: 1000 });
+		const rest = mdwiki.listPagesResult('', { limit: 1000 });
 		expect(rest.truncated).toBe(false);
 	});
 
@@ -170,18 +145,16 @@ viewLabels:
 	it('resolves layers.pages first, then frontmatter, then folder', async () => {
 		const { mdwiki } = await makeMdwiki();
 		await mdwiki.writePage('MANIFEST', PAGES_MANIFEST);
-		await mdwiki.writePage('Work/Implicit', 'no frontmatter\n');
 		await mdwiki.writePage('Work/Explicit', '---\nlayer: reading\n---\npublic now\n');
 		await mdwiki.writePage('Work/Mapped', '---\nlayer: working\n---\nmapped\n');
 
 		expect(mdwiki.layerOf('MANIFEST')).toBe('config');
 		expect(mdwiki.layerOf('CONFIG')).toBe('config');
-		expect(mdwiki.layerOf('Work/Implicit')).toBe('working');
 		expect(mdwiki.layerOf('Work/Explicit')).toBe('reading');
 		// layers.pages wins even over a contradictory frontmatter value
 		expect(mdwiki.layerOf('Work/Mapped')).toBe('config');
 
-		const mapped = mdwiki.listPagesResult('', { includeWorking: true });
+		const mapped = mdwiki.listPagesResult();
 		expect(mapped.pages.find((p) => p.path === 'MANIFEST')?.layer).toBe('config');
 		expect(mapped.pages.find((p) => p.path === 'CONFIG')?.layer).toBe('config');
 		const list = mdwiki.listPagesResult('Work');
@@ -192,7 +165,6 @@ viewLabels:
 		const search = mdwiki.search('public now');
 		expect(search.results.find((h) => h.path === 'Work/Explicit')?.layer).toBe('reading');
 		expect(mdwiki.search('mapped').results.map((h) => h.path)).toEqual(['Work/Mapped']);
-		expect(mdwiki.layers().labels.all).toBe('Alles');
 	});
 
 	it('check_manifest rejects bad page paths, unknown layers and invalid frontmatter layers', async () => {

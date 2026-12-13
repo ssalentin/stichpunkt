@@ -1,5 +1,6 @@
 import type { Handle } from '@sveltejs/kit/hooks';
 import { checkBearer, configuredToken, isProtectedPath } from '#lib/server/auth';
+import { getMdwiki } from '#lib/server/service';
 import { getCollections } from '#lib/server/collection-service';
 
 /** Set by the reverse proxy on the token router only, e.g. `X-Mdwiki-Zone: machine`. */
@@ -44,6 +45,11 @@ export const handle: Handle = async ({ event, resolve }) => {
 		// exception is the MANIFEST editor, a SvelteKit form action on /manifest (not under /_ui/),
 		// which validates before writing and is bound to the version that was opened.
 		return json(405, { error: 'read_only', message: 'The web UI is read only' }, { allow: 'GET, HEAD' });
+	}
+
+	// Gate all entry points together, including direct links, tags, exports and MCP.
+	if ((await getMdwiki()).needsUpgrade()) {
+		return json(503, { error: 'upgrade_required', message: 'Review MANIFEST.md and legacy working pages offline before serving this space.' }, { 'x-mdwiki-upgrade': 'required' });
 	}
 
 	const res = await resolve(event);

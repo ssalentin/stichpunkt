@@ -204,7 +204,7 @@ export function runPagesQuery(
 	index: SpaceIndex,
 	query: PagesQuery,
 	self = '',
-	opts: { candidates?: PageRec[]; exclude?: string; includeWorking?: boolean; layerOf?: (path: string) => Layer } = {}
+	opts: { candidates?: PageRec[]; exclude?: string; layerOf?: (path: string) => Layer } = {}
 ): PagesResult {
 	const layerOf = opts.layerOf ?? (() => 'reading' as Layer);
 	const show = query.show ?? 'list';
@@ -214,7 +214,7 @@ export function runPagesQuery(
 	const folderFilter = query.folder === 'this' ? folderOf(self) : query.folder;
 	const linksTo = query['links-to'] === 'this' ? self : query['links-to'];
 
-	let pages = (opts.candidates ?? index.list()).filter((p) => !p.hidden && (opts.includeWorking || layerOf(p.path) !== 'working'));
+	let pages = (opts.candidates ?? index.list()).filter((p) => !p.hidden && layerOf(p.path) !== 'working');
 
 	if (wanted.length) pages = pages.filter((p) => tagMatches(p.tags, wanted));
 	if (folderFilter) {

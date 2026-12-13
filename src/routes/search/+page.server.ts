@@ -16,6 +16,5 @@ export const load: PageServerLoad = async ({ url }) => {
 		// empty state: guide the eye with the most recently changed pages
 		return { q, sort, result: null, recent: mdwiki.recent(12), jumpTitles, tagNames };
 	}
-	// The client filters by the sidebar layer view without a roundtrip and shows 50.
-	return { q, sort, result: mdwiki.search(q, 200, true, sort), recent: [], jumpTitles, tagNames };
+	return { q, sort, result: mdwiki.search(q, 200, sort), recent: [], jumpTitles, tagNames };
 };
